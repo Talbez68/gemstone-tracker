@@ -48,6 +48,20 @@
   .sync-chip{display:inline-flex; align-items:center; gap:6px; background:rgba(255,255,255,.16);
     color:#fff; padding:7px 12px; border-radius:9px; font-size:14px; font-weight:600}
   .sync-chip b{font-weight:700}
+  .sync-acct{display:block; font-size:12px; color:var(--muted); text-align:center; margin:4px 0; direction:ltr}
+  .drive-banner{background:#fff4d6; border:1px solid #f0c36d; color:#6b4a00; padding:10px 14px; margin:10px 14px 0; border-radius:10px; font-size:14px; display:flex; gap:10px; align-items:center; flex-wrap:wrap}
+  .drive-nag{display:none; position:fixed; bottom:16px; right:16px; max-width:520px; z-index:62; background:#fff4d6; border:1px solid #f0c36d; color:#6b4a00; border-radius:12px; padding:10px 14px; gap:10px; align-items:center; box-shadow:0 8px 30px rgba(0,0,0,.18); font-size:14px}
+  @media print{ .drive-nag{display:none!important} }
+  .sync-note{display:none; position:fixed; bottom:16px; left:16px; max-width:460px; z-index:60; background:#fff; border:1px solid var(--line); border-radius:12px; padding:12px 14px; box-shadow:0 8px 30px rgba(0,0,0,.18); font-size:14px}
+  .sync-note .sn-lines{white-space:pre-line; margin:8px 0}
+  .undo-toast{display:none; position:fixed; bottom:16px; right:50%; transform:translateX(50%); z-index:61; background:#1f2a37; color:#fff; border-radius:12px; padding:10px 14px; gap:10px; align-items:center; box-shadow:0 8px 30px rgba(0,0,0,.25); white-space:pre-line; max-width:92vw}
+  .undo-toast .btn-outline{background:#fff}
+  .undo-toast .ut-x{color:#fff}
+  .rst-preview .rst-trips{max-height:220px; overflow:auto; border:1px solid var(--line); border-radius:8px; padding:6px 10px; margin:8px 0 14px}
+  .rst-preview .rst-trip{padding:4px 0; border-bottom:1px dashed var(--line)}
+  .rst-preview .rst-choice{margin:10px 0}
+  .rst-preview .rst-choice .btn{width:100%}
+  @media print{ .drive-banner,.sync-note,.undo-toast{display:none!important} }
   .btn-amber{background:var(--gold); color:#fff}
 
   /* ---------- Trip bar ---------- */
@@ -482,7 +496,7 @@
       <button class="menu-item" onclick="window.print()" title="הדפסת הטבלה או שמירתה כקובץ PDF. בחלון ההדפסה בוחרים את היעד 'שמירה כ‑PDF'.">🖨️ הדפסה / PDF</button>
       <button class="menu-item" onclick="emailPDF()" title="שולח את הנסיעה הנוכחית במייל: קודם שומרים PDF דרך ההדפסה, ואז נפתח מייל חדש לצרף אליו את הקובץ.">📧 שלח במייל</button>
       <button class="menu-item" onclick="backupJSON()" title="שמירת גיבוי מלא של כל הנסיעות והנתונים לקובץ אחד במחשב. כדאי לעשות מדי פעם, וגם כדי להעביר את הכול למחשב אחר.">💾 גיבוי הכל</button>
-      <label class="menu-item" style="cursor:pointer" title="טעינת קובץ גיבוי שנשמר קודם. שימו לב: הפעולה דורסת את כל הנתונים הקיימים כעת באפליקציה.">↺ שחזור גיבוי
+      <label class="menu-item" style="cursor:pointer" title="טעינת קובץ גיבוי שנשמר קודם. קודם רואים מה יש בו, ואז בוחרים: להחזיר רק את מה שחסר, או להחליף הכל. אפשר לבטל אחר כך.">↺ שחזור גיבוי
         <input type="file" accept=".json" onchange="restoreJSON(event)" style="display:none">
       </label>
       <label class="menu-item" style="cursor:pointer" title="ייבוא נסיעה ישנה מקובץ אקסל (.xlsx) של התבנית הישנה. נוספת כנסיעה חדשה בלי לדרוס כלום.">📥 ייבוא מאקסל ישן
@@ -501,6 +515,7 @@
 
   <div class="contentcol">
     <!-- Trip / business-travel selector -->
+    <div class="drive-banner" id="driveBanner" style="display:none"></div>
     <div class="tripbar">
       <span class="lead">📁 נסיעה:</span>
       <select id="tripSelect" title="בחירת הנסיעה שמוצגת כעת. כל נסיעה היא נפרדת ונשמרת לתמיד."></select>
@@ -547,11 +562,350 @@ const COLS = [
   {key:'notes',  label:'הערות',         type:'text'},
 ];
 
+/* ============================================================
+   SYNC ENGINE — stone-by-stone merge.
+   Google Drive holds the one real copy. This device keeps a working copy
+   so the app runs offline and saves instantly, but that copy is never
+   pasted over Drive: both sides are merged field by field.
+
+   Under the hood the data is kept a second time as a flat "doc": every
+   trip, vendor and stone (row) is an entity with an id, and every field
+   remembers when it was last changed (a stamp). The screens keep using
+   `state` exactly as before; save() works out what changed by comparing
+   state with the doc and stamps only those fields.
+
+   Merging two docs: for each field the later stamp wins. Deleting leaves
+   a marker (_del) instead of removing the entity, so the other device
+   learns about the delete instead of bringing the stone back. Stamps are
+   hybrid clocks: they follow the device clock but never go backwards and
+   always move past any stamp this device has seen, so a device whose
+   clock is behind still orders its new edits after what it received.
+   `base` is the doc as it was at the last successful sync; comparing to
+   it tells "both devices changed this" (a real conflict, which gets a
+   note) from "only one did".
+   ============================================================ */
+const SYNC_KEY='gemstone-sync-v1';
+const SYNC_FORMAT=2;
+/* Older versions of the app pick the copy with the later savedAt. Writing a
+   date far in the future makes an old tab always take Drive's copy instead
+   of pushing its own over it. */
+const OLD_APP_GUARD='9999-12-31T23:59:59.999Z';
+const ROOT_SKIP=['trips','activeTripId','savedAt'];   // activeTripId: which trip is open – per device
+const TRIP_SKIP=['id','vendors','activeId'];          // activeId: which vendor tab is open – per device
+const VENDOR_SKIP=['id','rows'];
+const ROW_SKIP=['id'];
+
+function emptyDoc(){ return {e:{}, o:{}}; }
+function clone(o){ return o==null?o:JSON.parse(JSON.stringify(o)); }
+function same(a,b){ return JSON.stringify(a===undefined?null:a)===JSON.stringify(b===undefined?null:b); }
+
+function loadSync(){
+  let s=null; try{ s=JSON.parse(localStorage.getItem(SYNC_KEY)); }catch(e){}
+  s=s||{};
+  if(!s.dev) s.dev=Math.random().toString(36).slice(2,8);
+  s.ms=s.ms||0; s.c=s.c||0;
+  if(!s.doc) s.doc=null;
+  if(s.base===undefined) s.base=null;               // null = never synced with Drive
+  return s;
+}
+let sync=loadSync();
+function persistSync(){ try{ localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); }catch(e){} }
+
+/* ---- hybrid clock stamps: "<ms base36>.<counter>.<device>", sortable as text ---- */
+function stampOf(ms,c,dev){ return ms.toString(36).padStart(9,'0')+'.'+c.toString(36).padStart(4,'0')+'.'+dev; }
+function hlcNow(){
+  const now=Date.now();
+  if(now>sync.ms){ sync.ms=now; sync.c=0; } else sync.c++;
+  return stampOf(sync.ms,sync.c,sync.dev);
+}
+function hlcSeen(st){
+  if(!st) return; const p=st.split('.'); const ms=parseInt(p[0],36), c=parseInt(p[1],36);
+  if(!isFinite(ms)) return;
+  if(ms>sync.ms||(ms===sync.ms&&c>sync.c)){ sync.ms=ms; sync.c=c; }
+}
+function hlcSeenDoc(doc){
+  for(const id in doc.e){ const t=doc.e[id].t; for(const k in t) hlcSeen(t[k]); }
+  for(const id in doc.o) hlcSeen(doc.o[id].t);
+}
+
+/* every trip, vendor and row needs an id that is the same on every device.
+   Rows from before this version had none: they get one built from their
+   vendor and serial (MS-03), so two devices migrating the same data agree. */
+function ensureIds(st){
+  const used=new Set();
+  const fresh=p=>{ let id; do id=rid(p); while(used.has(id)); return id; };
+  (st.trips||[]).forEach(t=>{
+    if(!t.id||used.has(t.id)) t.id=fresh('t'); used.add(t.id);
+    (t.vendors||[]).forEach(v=>{
+      if(!v.id||used.has(v.id)) v.id=fresh('v'); used.add(v.id);
+      v.rows=v.rows||[];
+      const count={}; v.rows.forEach(r=>{ const s=(r.serial||'').trim(); if(s) count[s]=(count[s]||0)+1; });
+      v.rows.forEach((r,i)=>{
+        if(r.id&&!used.has(r.id)){ used.add(r.id); return; }
+        if(!r.id){ const s=(r.serial||'').trim();
+          let id=s&&count[s]===1 ? 'r:'+v.id+':'+s : 'r:'+v.id+':#'+i;
+          if(used.has(id)) id=fresh('r');
+          r.id=id;
+        } else r.id=fresh('r');                       // a copied row (duplicated trip) gets its own id
+        used.add(r.id);
+      });
+    });
+  });
+  return st;
+}
+
+/* {shipment:{to,number}} -> {'shipment.to':..,'shipment.number':..} and back */
+function flatFields(obj,skip){
+  const out={};
+  for(const k of Object.keys(obj)){
+    if(skip.includes(k)) continue; const v=obj[k];
+    if(v===undefined) continue;
+    if(v&&typeof v==='object'&&!Array.isArray(v)){ for(const k2 of Object.keys(v)) if(v[k2]!==undefined) out[k+'.'+k2]=v[k2]; }
+    else out[k]=v;
+  }
+  return out;
+}
+function unflat(f){
+  const o={};
+  for(const k of Object.keys(f)){
+    if(k[0]==='_') continue; const v=f[k]; if(v===null||v===undefined) continue;
+    const dot=k.indexOf('.');
+    if(dot>0){ const a=k.slice(0,dot), b=k.slice(dot+1); (o[a]=o[a]&&typeof o[a]==='object'?o[a]:{})[b]=v; }
+    else o[k]=v;
+  }
+  return o;
+}
+
+/* Fold `st` into `doc`: every field that differs gets value + stamp. Returns
+   how many fields changed. An entity that is gone from `st` while its parent
+   is still there was deleted on purpose and gets the _del marker; one whose
+   whole parent went keeps its own marker clear, so bringing the parent back
+   brings all of it back. */
+function commitInto(doc,st,stamp,keepMissing){
+  let n=0; const seen=new Set(['_root']);
+  const setF=(ent,k,v)=>{ if(k in ent.f && same(ent.f[k],v)) return; ent.f[k]=v; ent.t[k]=stamp(); n++; };
+  const touch=(id,kind,parent,fields)=>{
+    let ent=doc.e[id]; if(!ent) ent=doc.e[id]={k:kind,f:{},t:{}};
+    seen.add(id);
+    if(parent!=null) setF(ent,'_p',parent);
+    setF(ent,'_del',false);
+    for(const k of Object.keys(fields)) setF(ent,k,fields[k]);
+    for(const k of Object.keys(ent.f)) if(k[0]!=='_' && !(k in fields) && ent.f[k]!==null) setF(ent,k,null);
+  };
+  const setOrder=(cid,ids)=>{
+    const o=doc.o[cid]; const now=new Set(ids);
+    if(o && same(o.ids.filter(id=>now.has(id)),ids) && ids.every(id=>o.ids.includes(id))) return;
+    doc.o[cid]={ids:ids.slice(), t:stamp()}; n++;
+  };
+  touch('_root','root',null,flatFields(st,ROOT_SKIP));
+  (st.trips||[]).forEach(t=>{
+    touch(t.id,'trip','_root',flatFields(t,TRIP_SKIP));
+    (t.vendors||[]).forEach(v=>{
+      touch(v.id,'vendor',t.id,flatFields(v,VENDOR_SKIP));
+      (v.rows||[]).forEach(r=>touch(r.id,'row',v.id,flatFields(r,ROW_SKIP)));
+      setOrder(v.id,(v.rows||[]).map(r=>r.id));
+    });
+    setOrder(t.id,(t.vendors||[]).map(v=>v.id));
+  });
+  setOrder('_root',(st.trips||[]).map(t=>t.id));
+  if(keepMissing) return n;
+  for(const id of Object.keys(doc.e)){
+    if(seen.has(id)) continue; const e=doc.e[id];
+    if(e.f._del===true) continue;
+    if(seen.has(e.f._p)) setF(e,'_del',true);
+  }
+  return n;
+}
+
+/* The screens' view of a doc. Device-only choices (open trip, open tab) are
+   carried over from `prev`. */
+function projectDoc(doc,prev){
+  const live=id=>{ const e=doc.e[id]; return !!e && e.f._del!==true; };
+  const kids=(cid,kind)=>{
+    const out=[], have=new Set(), o=doc.o[cid];
+    const ok=id=>{ const e=doc.e[id]; return e && e.k===kind && e.f._p===cid && live(id) && !have.has(id); };
+    if(o) for(const id of o.ids) if(ok(id)){ out.push(id); have.add(id); }
+    const rest=Object.keys(doc.e).filter(ok).sort((a,b)=>((doc.e[a].t._p||'')+a).localeCompare((doc.e[b].t._p||'')+b));
+    return out.concat(rest);
+  };
+  const st=unflat(doc.e._root?doc.e._root.f:{});
+  const pTrips={}; ((prev&&prev.trips)||[]).forEach(t=>pTrips[t.id]=t);
+  st.trips=kids('_root','trip').map(tid=>{
+    const t=Object.assign({id:tid},unflat(doc.e[tid].f));
+    t.vendors=kids(tid,'vendor').map(vid=>{
+      const v=Object.assign({id:vid},unflat(doc.e[vid].f));
+      v.rows=kids(vid,'row').map(rid_=>Object.assign({id:rid_},unflat(doc.e[rid_].f)));
+      return v;
+    });
+    const was=pTrips[tid];
+    t.activeId=(was&&was.activeId&&(was.activeId==='__summary__'||t.vendors.some(v=>v.id===was.activeId)))?was.activeId:(t.vendors[0]&&t.vendors[0].id)||null;
+    return t;
+  });
+  st.currency=st.currency||'$';
+  st.activeTripId=(prev&&st.trips.some(t=>t.id===prev.activeTripId))?prev.activeTripId:(st.trips[0]&&st.trips[0].id);
+  if(prev&&prev.savedAt) st.savedAt=prev.savedAt;
+  return st;
+}
+
+/* ---- merge two docs; `base` is the last doc both sides agreed on (or null) ---- */
+function tieBreak(a,b){ const x=JSON.stringify(a), y=JSON.stringify(b);
+  const ea=a===''||a==null, eb=b===''||b==null;
+  if(ea!==eb) return ea?-1:1;                        // a filled-in value beats an empty one
+  return x<y?-1:x>y?1:0; }
+function entLabel(doc,id){
+  const e=doc.e[id]; if(!e) return '';
+  if(e.k==='row'){ const v=doc.e[e.f._p]; return (e.f.serial||'שורה')+(v?' ('+(v.f.name||'')+')':''); }
+  return e.f.name||'';
+}
+const FIELD_HE={weight:'משקל',stones:'מספר אבנים',shape:'צורה',cost:'עלות לקראט',cert:'תעודה',notes:'הערות',serial:'סריה',name:'שם',code:'קוד',date:'תאריך'};
+function mergeDocs(L,R,base,notes){
+  notes=notes||[];
+  const out=emptyDoc(), B=base||null;
+  const ids=new Set([...Object.keys(L.e),...Object.keys(R.e)]);
+  for(const id of ids){
+    const a=L.e[id], b=R.e[id];
+    if(!a||!b){ out.e[id]=clone(a||b); continue; }
+    const e={k:a.k||b.k,f:{},t:{}}, be=B&&B.e[id];
+    const keys=new Set([...Object.keys(a.f),...Object.keys(b.f)]);
+    for(const k of keys){
+      const ina=k in a.f, inb=k in b.f, ta=a.t[k]||'', tb=b.t[k]||'';
+      let src;
+      if(!inb) src=a; else if(!ina) src=b;
+      else if(ta>tb) src=a; else if(tb>ta) src=b;
+      else src=tieBreak(a.f[k],b.f[k])>=0?a:b;
+      e.f[k]=clone(src.f[k]); if(src.t[k]) e.t[k]=src.t[k];
+      // both sides changed the same field since the last sync, to different values
+      if(B && ina && inb && k[0]!=='_' && !same(a.f[k],b.f[k])){
+        const bt=(be&&be.t[k])||'';
+        if(ta!==bt && tb!==bt) notes.push({kind:'conflict', id, field:k, kept:src.f[k], lost:(src===a?b:a).f[k]});
+      }
+    }
+    out.e[id]=e;
+  }
+  const oids=new Set([...Object.keys(L.o),...Object.keys(R.o)]);
+  for(const cid of oids){
+    const a=L.o[cid], b=R.o[cid];
+    if(!a||!b){ out.o[cid]=clone(a||b); continue; }
+    let win=a, lose=b;
+    if(b.t>a.t||(b.t===a.t&&JSON.stringify(b.ids)>JSON.stringify(a.ids))){ win=b; lose=a; }
+    const ids_=win.ids.slice();
+    lose.ids.forEach((id,i)=>{                         // keep what only the other side had, next to its old neighbour
+      if(ids_.includes(id)) return;
+      let at=0; for(let j=i-1;j>=0;j--){ const p=ids_.indexOf(lose.ids[j]); if(p>=0){ at=p+1; break; } }
+      ids_.splice(at,0,id);
+    });
+    out.o[cid]={ids:ids_, t:win.t};
+  }
+  if(B) reviveConcurrent(out,L,R,B,notes);
+  return out;
+}
+/* A delete must not swallow work the deleting device never saw. */
+function changedSince(side,base,id){
+  const e=side.e[id]; if(!e) return false; const be=base.e[id];
+  if(!be) return true;
+  return Object.keys(e.t).some(k=>k!=='_del' && e.t[k]!==(be.t[k]||''));
+}
+function reviveConcurrent(out,L,R,B,notes){
+  const revive=(id,why)=>{ const e=out.e[id]; if(!e||e.f._del!==true) return;
+    e.f._del=false; e.t._del=hlcNow(); notes.push({kind:'revived', id, why}); };
+  for(const id of Object.keys(out.e)){
+    const e=out.e[id]; if(e.f._del!==true) continue;
+    const a=L.e[id], b=R.e[id]; if(!a||!b) continue;
+    const delA=a.f._del===true, delB=b.f._del===true; if(delA===delB) continue;
+    const keeper=delA?R:L;
+    if(changedSince(keeper,B,id)) revive(id,'edited');
+  }
+  // a stone added (or changed) inside a vendor or trip that the other device deleted
+  let again=true;
+  while(again){ again=false;
+    for(const id of Object.keys(out.e)){
+      const e=out.e[id]; if(e.f._del===true||e.k==='root') continue;
+      const p=out.e[e.f._p]; if(!p||p.f._del!==true) continue;
+      const side=(L.e[id]&&changedSince(L,B,id))?L:(R.e[id]&&changedSince(R,B,id))?R:null;
+      if(side){ revive(e.f._p,'child'); again=true; }
+    }
+  }
+}
+
+/* after a merge: no trip may end up with no vendors, and nothing may end up with no trips */
+function keepNonEmpty(doc){
+  const liveKids=(cid,kind)=>Object.keys(doc.e).filter(id=>{ const e=doc.e[id]; return e.k===kind&&e.f._p===cid&&e.f._del!==true; });
+  const bringBack=(cid,kind)=>{
+    const dead=Object.keys(doc.e).filter(id=>{ const e=doc.e[id]; return e.k===kind&&e.f._p===cid&&e.f._del===true; })
+      .sort((a,b)=>(doc.e[b].t._del||'').localeCompare(doc.e[a].t._del||''));
+    if(dead[0]){ const e=doc.e[dead[0]]; e.f._del=false; e.t._del=hlcNow(); }
+  };
+  if(!liveKids('_root','trip').length) bringBack('_root','trip');
+  for(const tid of liveKids('_root','trip')) if(!liveKids(tid,'vendor').length) bringBack(tid,'vendor');
+}
+
+/* Two devices adding a stone at once both take the next serial, and two
+   devices opening an invoice at once both take the next number. The one
+   that came second is renumbered. Only applies to what changed since the
+   last sync, so numbers he typed himself long ago are left alone. */
+function fixDuplicates(st,doc,base,notes){
+  if(!base) return;
+  const stampOfF=(id,k)=>((doc.e[id]&&doc.e[id].t[k])||'');
+  const fresh=id=>changedSince(doc,base,id);
+  st.trips.forEach(t=>t.vendors.forEach(v=>{
+    const code=vendorCode(v); if(!code) return;
+    const re=new RegExp('^'+code+'-0*(\\d+)$','i'), by={};
+    v.rows.forEach(r=>{ const m=(r.serial||'').trim().match(re); if(m) (by[+m[1]]=by[+m[1]]||[]).push(r); });
+    Object.values(by).forEach(list=>{
+      if(list.length<2 || !list.some(r=>fresh(r.id))) return;
+      list.sort((a,b)=>stampOfF(a.id,'serial').localeCompare(stampOfF(b.id,'serial')));
+      list.slice(1).forEach(r=>{ const old=r.serial; r.serial=makeSerial(code,nextSerialNum(v));
+        notes.push({kind:'serial', id:r.id, from:old, to:r.serial, vendor:v.name}); });
+    });
+  }));
+  const byNo={};
+  st.trips.forEach(t=>{ const n=t.shipment&&t.shipment.number; if(n) (byNo[n]=byNo[n]||[]).push(t); });
+  let last=num(st.lastInvoiceNo);
+  st.trips.forEach(t=>{ const n=num(t.shipment&&t.shipment.number); if(n>last) last=n; });
+  Object.values(byNo).forEach(list=>{
+    if(list.length<2 || !list.some(t=>fresh(t.id))) return;
+    list.sort((a,b)=>stampOfF(a.id,'shipment.number').localeCompare(stampOfF(b.id,'shipment.number')));
+    list.slice(1).forEach(t=>{ const old=t.shipment.number; last=Math.max(last,SHIP_NO_FROM)+1; t.shipment.number=String(last);
+      notes.push({kind:'invoice', id:t.id, from:old, to:t.shipment.number, trip:t.name}); });
+  });
+  if(last>num(st.lastInvoiceNo)) st.lastInvoiceNo=last;
+}
+
+/* how many trips/vendors/stones changed here and have not reached Drive yet */
+function pendingCount(){
+  if(!sync.doc) return 0;
+  const B=sync.base; let n=0;
+  for(const id in sync.doc.e){ const e=sync.doc.e[id], b=B&&B.e[id];
+    if(!b||!same(e.t,b.t)) n++; }
+  if(!B) return Math.max(n,1);
+  for(const id in sync.doc.o){ const o=sync.doc.o[id], b=B.o[id]; if(!b||o.t!==b.t) n++; }
+  return n;
+}
+function docsEqual(a,b){ return !!a&&!!b&&same(a,b); }
+
+/* plain-language list of what a merge decided, for the note he sees */
+function describeNotes(notes,doc){
+  const lines=[];
+  for(const n of notes){
+    if(n.kind==='conflict'){
+      const f=FIELD_HE[n.field.split('.').pop()]||n.field;
+      lines.push(`• ${entLabel(doc,n.id)} – ${f}: נשמר "${n.kept??''}" (במקום "${n.lost??''}" מהמכשיר השני)`);
+    }else if(n.kind==='revived'){
+      lines.push(`• ${entLabel(doc,n.id)} נמחק במכשיר אחד אבל שונה במכשיר השני – הוא נשאר. אם צריך, אפשר למחוק אותו שוב.`);
+    }else if(n.kind==='serial'){
+      lines.push(`• ${n.vendor}: הסריה ${n.from} נוספה בשני מכשירים – השורה השנייה קיבלה ${n.to}`);
+    }else if(n.kind==='invoice'){
+      lines.push(`• חשבונית ${n.from} נפתחה בשני מכשירים – לנסיעה "${n.trip}" ניתן מספר חדש ${n.to}`);
+    }
+  }
+  return lines;
+}
+
 let state = load();
 
 /* ---------- model ---------- */
 function rid(p){ return p+Math.random().toString(36).slice(2,9); }
-function blankRow(){ return {serial:'',weight:'',stones:'',shape:'',cost:'',cert:'',notes:''}; }
+function blankRow(){ return {id:rid('r'),serial:'',weight:'',stones:'',shape:'',cost:'',cert:'',notes:''}; }
 function newVendor(name, code=''){ const r=blankRow(); if(code) r.serial=makeSerial(code,1); return {id:rid('v'), name, code, rows:[r]}; }
 /* ---- vendor codes & auto-serials (CODE-01, CODE-02 ...) ---- */
 function vendorCode(v){ return ((v&&v.code) || (state&&state.vendorCodes&&state.vendorCodes[v.name]) || '').toUpperCase(); }
@@ -592,6 +946,16 @@ function migrateRows(s){
   return s;
 }
 function load(){
+  const s=loadRaw();
+  ensureIds(s);
+  if(!sync.doc){                                    // first run of this version: today's data becomes the starting point
+    sync.doc=emptyDoc(); commitInto(sync.doc,s,()=>''); sync.base=null; persistSync();
+  }else if(commitInto(sync.doc,s,hlcNow)){         // an older version of the app (another tab) changed the data
+    persistSync();
+  }
+  return s;
+}
+function loadRaw(){
   try{
     const s=JSON.parse(localStorage.getItem(STORAGE_KEY));
     if(s && s.trips){ if(!s.activeTripId) s.activeTripId=s.trips[0]?.id; return migrateRows(s); }
@@ -605,15 +969,21 @@ function load(){
       return {currency:old.currency||'$', activeTripId:t.id, trips:[t]};
     }
   }catch(e){}
+  if(sync.doc) return projectDoc(sync.doc,null);   // the data itself survived in the sync store
   return defaultState();
 }
 let saveTimer=null;
 function save(){
-  state.savedAt=new Date().toISOString();      // whose copy is newer, for cloud sync
+  state.savedAt=new Date().toISOString();
+  ensureIds(state);
+  const changed=commitInto(sync.doc,state,hlcNow);   // stamp exactly what changed, field by field
+  // the plain copy first, the stamped one second: if the browser dies in
+  // between, the next start sees the edit in the plain copy and stamps it then
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if(changed) persistSync();
   const el=$('saved'); el.classList.add('show');
   clearTimeout(saveTimer); saveTimer=setTimeout(()=>el.classList.remove('show'),1200);
-  scheduleDrivePush();      // mirror to Google Drive, if connected
+  if(changed) scheduleDrivePush();      // merge into Google Drive, if connected
   scheduleSnapshot();       // rolling daily snapshots (+ off-device backup folder)
 }
 
@@ -967,7 +1337,7 @@ function deleteVendor(id){
   save(); render();
 }
 
-let dbt=null; function debouncedSave(){ clearTimeout(dbt); dbt=setTimeout(save,400); }
+let dbt=null; function debouncedSave(){ clearTimeout(dbt); dbt=setTimeout(()=>{ dbt=null; save(); },400); }
 
 /* ----- numeric-only columns: accept digits (one dot for decimals) + warn ----- */
 const VALIDATED_NUM = {weight:'num', stones:'int', cost:'num'};   // משקל, מספר אבנים, עלות לקראט
@@ -1004,29 +1374,146 @@ function emailPDF(){
   setTimeout(()=>{ window.focus(); window.print(); }, 500);
 }
 
-function backupJSON(){ download(JSON.stringify(state,null,2),`gemstones_backup_${today()}.json`,'application/json'); }
+/* the file name carries the time too: several backups on one day are told apart */
+function backupJSON(){
+  const d=new Date(), hm=String(d.getHours()).padStart(2,'0')+String(d.getMinutes()).padStart(2,'0');
+  const data=Object.assign({},state,{backupAt:d.toISOString()});
+  download(JSON.stringify(data,null,2),`gemstones_backup_${today()}_${hm}.json`,'application/json');
+}
 function restoreJSON(ev){
   const f=ev.target.files[0]; if(!f) return;
   const rd=new FileReader();
-  rd.onload=async()=>{
+  rd.onload=()=>{
     let s;
-    try{ s=JSON.parse(rd.result); if(!s||(!s.trips&&!s.vendors)) throw 0; }
+    try{ s=JSON.parse(rd.result); if(s&&s.state&&s.state.trips) s=s.state; if(!s||(!s.trips&&!s.vendors)) throw 0; }
     catch(e){ alert('הקובץ אינו גיבוי תקין.'); return; }
-    if(!confirm('שחזור גיבוי ידרוס את כל הנתונים הנוכחיים'
-      +(driveOn?' – בכל המכשירים המחוברים לחשבון':'')+'. להמשיך?')) return;
-    if(s.trips){ state=migrateRows(s); } else { // v1 backup
+    if(!s.trips){ // v1 backup
       const t={id:rid('t'),name:'נסיעה מיובאת',date:today(),activeId:s.vendors[0]?.id,vendors:s.vendors};
-      state={currency:s.currency||'$',activeTripId:t.id,trips:[t]};
+      s={currency:s.currency||'$',activeTripId:t.id,trips:[t]};
     }
-    if(!state.activeTripId) state.activeTripId=state.trips[0]?.id;
-    // Same as restoreSnapshot: the restore has to reach Drive now and unguarded.
-    // Left to the debounced push, the copy in Drive (or another device's next
-    // save) counted as "newer" and was pulled straight back over the restore.
-    save(); render();
-    if(driveOn&&!driveNeedsAuth){ try{ await driveForcePush(); }catch(e){} }
-    alert('הגיבוי שוחזר בהצלחה ✓'+(driveOn?'\nהשחזור נשלח ל‑Drive ויופיע גם במכשירים האחרים.':''));
+    openRestorePreview(s, f.name, s.backupAt||s.savedAt||(f.lastModified?new Date(f.lastModified).toISOString():''));
   };
   rd.readAsText(f); ev.target.value='';
+}
+
+/* ============================================================
+   RESTORE — a backup (file, daily version or safety copy) is shown first,
+   then by default only what is missing comes back: trips, vendors and
+   stones that are gone, and empty cells (photo links included) that the
+   backup has filled. Nothing newer is overwritten. "Replace everything"
+   is a separate, clearly marked choice. Either way the data from just
+   before the restore is kept aside, so one tap undoes it.
+   ============================================================ */
+function backupSummary(d){
+  const trips=(d&&d.trips)||[]; let stones=0, photos=0;
+  trips.forEach(t=>(t.vendors||[]).forEach(v=>(v.rows||[]).forEach(r=>{ if(hasData(r)) stones++; if(r.cert) photos++; })));
+  return {trips:trips.length, stones, photos};
+}
+function fmtWhen(iso){
+  const d=new Date(iso||''); if(isNaN(d)) return '';
+  return d.toLocaleDateString('he-IL')+' '+d.toLocaleTimeString('he-IL',{hour:'2-digit',minute:'2-digit'});
+}
+/* bring back into `cur` whatever `bk` has and `cur` lacks; returns what it did */
+function mergeMissing(cur,bk){
+  const c={trips:0,vendors:0,stones:0,cells:0,photos:0};
+  const COPY=['serial','weight','stones','shape','cost','cert','notes'];
+  const countRows=v=>(v.rows||[]).filter(hasData).length;
+  for(const tb of (bk.trips||[])){
+    let tc=cur.trips.find(t=>t.id===tb.id)||cur.trips.find(t=>t.name===tb.name&&(t.date||'')===(tb.date||''));
+    if(!tc){ const t=clone(tb); cur.trips.push(t); c.trips++; (t.vendors||[]).forEach(v=>{ c.stones+=countRows(v); (v.rows||[]).forEach(r=>{ if(r.cert) c.photos++; }); }); continue; }
+    for(const vb of (tb.vendors||[])){
+      let vc=tc.vendors.find(v=>v.id===vb.id)||tc.vendors.find(v=>v.name===vb.name);
+      if(!vc){ const v=clone(vb); tc.vendors.push(v); c.vendors++; c.stones+=countRows(v); (v.rows||[]).forEach(r=>{ if(r.cert) c.photos++; }); continue; }
+      if(!vc.code&&vb.code) vc.code=vb.code;
+      for(const rb of (vb.rows||[])){
+        const s=(rb.serial||'').trim();
+        let rc=vc.rows.find(r=>r.id===rb.id)||(s?vc.rows.find(r=>(r.serial||'').trim()===s):null);
+        if(!rc){ if(!hasData(rb)) continue;
+          // an empty row can take it (a fresh row with only its serial)
+          vc.rows.push(clone(rb)); c.stones++; if(rb.cert) c.photos++; continue; }
+        const wasEmpty=!hasData(rc);
+        let filled=false;
+        for(const k of COPY){ if(!rc[k]&&rb[k]){ rc[k]=rb[k]; c.cells++; filled=true; if(k==='cert') c.photos++; } }
+        if(filled&&wasEmpty&&hasData(rc)) c.stones++;
+      }
+    }
+  }
+  if(bk.vendorCodes){ cur.vendorCodes=cur.vendorCodes||{}; for(const k in bk.vendorCodes) if(!cur.vendorCodes[k]) cur.vendorCodes[k]=bk.vendorCodes[k]; }
+  return c;
+}
+function describeAdded(c){
+  const p=[];
+  if(c.trips) p.push(c.trips+' נסיעות');
+  if(c.vendors) p.push(c.vendors+' ספקים');
+  if(c.stones) p.push(c.stones+' אבנים');
+  if(c.photos) p.push(c.photos+' קישורים לתמונות תעודה');
+  if(c.cells&&!p.length) p.push(c.cells+' תאים ריקים שהתמלאו');
+  return p.join(', ');
+}
+/* the dialog: what is in the backup, and what each choice would do */
+function openRestorePreview(data,title,when){
+  closeRestore();
+  const bk=migrateRows(ensureIds(clone(data)));
+  if(!bk.activeTripId) bk.activeTripId=bk.trips[0]&&bk.trips[0].id;
+  const sum=backupSummary(bk);
+  const trial=clone(state), added=mergeMissing(trial,clone(bk)), addTxt=describeAdded(added);
+  let html='<div class="rst-box rst-preview"><h2>↺ שחזור מגיבוי</h2>'
+    +`<p class="rst-file"><b>${escapeHtml(title||'')}</b>${when?' · נשמר '+escapeHtml(fmtWhen(when)):''}</p>`
+    +`<p>בגיבוי: <b>${sum.trips}</b> נסיעות · <b>${sum.stones}</b> אבנים · <b>${sum.photos}</b> תמונות תעודה</p><div class="rst-trips">`;
+  for(const t of bk.trips){
+    const vs=(t.vendors||[]).map(v=>`${escapeHtml(v.name)}: ${(v.rows||[]).filter(hasData).length}`).join(' · ');
+    html+=`<div class="rst-trip"><b>${escapeHtml(tripLabel(t))}</b><div class="rst-meta">${vs}</div></div>`;
+  }
+  html+='</div>'
+    +`<div class="rst-choice"><button class="btn btn-add" id="rstMerge" ${addTxt?'':'disabled'}>החזר את מה שחסר (מומלץ)</button>`
+    +`<div class="rst-meta">${addTxt?'יחזרו: '+escapeHtml(addTxt)+'. שום דבר שקיים עכשיו לא יימחק או ישתנה.':'כל מה שבגיבוי כבר נמצא בנתונים הנוכחיים – אין מה להחזיר.'}</div></div>`
+    +'<div class="rst-choice"><button class="btn btn-danger" id="rstReplace">החלף הכל בגיבוי</button>'
+    +'<div class="rst-meta">⚠️ הנתונים הנוכחיים יוחלפו בגיבוי'+(driveOn?' – בכל המכשירים':'')+'. כל מה שנוסף אחרי שהגיבוי נשמר ייעלם (אפשר לבטל אחר כך).</div></div>'
+    +'<div style="text-align:left;margin-top:16px"><button class="btn btn-sm btn-outline" id="rstCancel">ביטול</button></div></div>';
+  let ov=$('rstOverlay'); if(!ov){ ov=document.createElement('div'); ov.id='rstOverlay'; ov.className='rst-overlay'; document.body.appendChild(ov); }
+  ov.innerHTML=html; ov.style.display='flex'; ov.onclick=e=>{ if(e.target===ov) closeRestore(); };
+  $('rstCancel').onclick=closeRestore;
+  $('rstMerge').onclick=()=>applyRestore(bk,'merge');
+  $('rstReplace').onclick=()=>{ if(confirm('להחליף את כל הנתונים בגיבוי?'+(driveOn?' זה יחול על כל המכשירים.':'')+'\nאפשר לבטל מיד אחר כך.')) applyRestore(bk,'replace'); };
+}
+let lastUndoKey=null;
+async function applyRestore(bk,mode){
+  closeRestore();
+  flushTyping();
+  lastUndoKey=await safetyCopy('לפני שחזור');
+  let msg;
+  if(mode==='merge'){
+    const c=mergeMissing(state,clone(bk));
+    msg='שוחזר ✓ – חזרו: '+(describeAdded(c)||'אין שינוי');
+  }else{
+    const keep={activeTripId:state.activeTripId, savedAt:state.savedAt};
+    state=Object.assign(clone(bk),keep);
+    if(!state.trips.some(t=>t.id===state.activeTripId)) state.activeTripId=state.trips[0]&&state.trips[0].id;
+    msg='הגיבוי שוחזר במלואו ✓';
+  }
+  save(); render(); showView('tracker');
+  if(driveOn&&!driveNeedsAuth){ try{ await driveSync(); }catch(e){} msg+='\nהשחזור נשלח ל‑Drive ויופיע גם במכשירים האחרים.'; }
+  showUndoToast(msg);
+}
+function showUndoToast(msg){
+  let t=$('undoToast');
+  if(!t){ t=document.createElement('div'); t.id='undoToast'; t.className='undo-toast'; document.body.appendChild(t); }
+  t.innerHTML='<span class="ut-msg"></span> <button class="btn btn-sm btn-outline">↶ בטל שחזור</button> <button class="btn btn-sm btn-ghost ut-x">✕</button>';
+  t.querySelector('.ut-msg').textContent=msg;
+  t.querySelector('.btn-outline').onclick=undoRestore;
+  t.querySelector('.ut-x').onclick=()=>{ t.style.display='none'; };
+  t.style.display='flex';
+}
+async function undoRestore(){
+  const t=$('undoToast'); if(t) t.style.display='none';
+  if(!lastUndoKey) return;
+  const rec=(await snapAll()).find(r=>r.day===lastUndoKey); if(!rec) return;
+  const keep={activeTripId:state.activeTripId, savedAt:state.savedAt};
+  state=Object.assign(migrateRows(ensureIds(clone(rec.data))),keep);
+  lastUndoKey=null;
+  save(); render(); showView('tracker');
+  if(driveOn&&!driveNeedsAuth){ try{ await driveSync(); }catch(e){} }
+  alert('השחזור בוטל – הנתונים חזרו למצב שלפניו ✓');
 }
 
 /* ============================================================
@@ -1222,7 +1709,8 @@ async function saveCertImage(file){
   const blob=await compressImage(file).catch(()=>file);
   const name='cert_'+rid('').slice(0,10)+'.jpg';
   await certImgPut(name,blob);                            // local cache – always
-  driveCertUpload(name,blob,activeTrip()).catch(()=>{});  // + Google Drive, so every device gets it
+  await certQueueAdd(name);                               // + Google Drive, retried until it gets there
+  driveCertUpload(name,blob,activeTrip()).then(ok=>{ if(ok) certQueueDel(name); }).catch(()=>{});
   return name;
 }
 async function certBlob(name){
@@ -1242,8 +1730,10 @@ async function certURL(name){
 async function deleteCertImage(name){
   if(!name) return;
   if(_certURLs[name]){ URL.revokeObjectURL(_certURLs[name]); delete _certURLs[name]; }
+  if(certInUse(name)) return;                            // another stone still shows it
   await certImgDel(name).catch(()=>{});
-  driveCertDelete(name).catch(()=>{});
+  certQueueDel(name).catch(()=>{});
+  driveCertTrash(name).catch(()=>{});                     // into Drive's trash folder for 30 days
 }
 
 /* editable cell in the main table */
@@ -1259,7 +1749,7 @@ function certCell(r,tr){
         img.replaceWith(certMissing());
         // a photo just taken on the other device can reach Drive a moment after
         // the row does – give it a couple of chances before giving up
-        if(driveOn && tries<3){ tries++; setTimeout(render,4000); }
+        if(driveOn && tries<8){ tries++; setTimeout(render,tries<3?4000:15000); }
       });
       img.onclick=()=>openCertLightbox(r,render);
       box.appendChild(img);
@@ -1277,9 +1767,9 @@ function certCell(r,tr){
   return box;
 }
 function certMissing(){
-  const s=document.createElement('span'); s.className='cert-missing'; s.textContent='🖼️?';
+  const s=document.createElement('span'); s.className='cert-missing'; s.textContent=driveOn?'⏳':'🖼️?';
   s.title = driveOn
-    ? 'התמונה עדיין לא ירדה מ‑Google Drive. אם היא צולמה עכשיו במכשיר אחר – היא תופיע תוך רגע.'
+    ? 'התמונה עדיין בדרך: היא צולמה במכשיר אחר ועוד לא הגיעה ל‑Google Drive. היא תופיע לבד כשהמכשיר ההוא יהיה מחובר לאינטרנט.'
     : 'התמונה לא נמצאה במכשיר הזה. חברו את תיקיית הגיבוי או סנכרנו עם Google Drive כדי לטעון אותה.';
   return s;
 }
@@ -1354,17 +1844,35 @@ async function snapDel(day){ const db=await idbDB(); return new Promise((res,rej
 const SNAP_KEEP=14, DRIVE_BACKUP_KEEP=30;
 let snapTimer=null;
 function scheduleSnapshot(){ clearTimeout(snapTimer); snapTimer=setTimeout(saveSnapshot,4000); }
+/* one version every 4 hours (key "2026-11-29 08:00"); see pruneSnapshots for how long they stay */
 async function saveSnapshot(){
   try{
-    await snapPut({day:today(), ts:new Date().toISOString(), data:JSON.parse(JSON.stringify(state))});
-    const all=await snapAll();
-    if(all.length>SNAP_KEEP){ all.sort((a,b)=>a.day.localeCompare(b.day));
-      for(const r of all.slice(0,all.length-SNAP_KEEP)) await snapDel(r.day); }
+    const h=new Date().getHours(), slot=String(h-h%4).padStart(2,'0')+':00';
+    await snapPut({day:today()+' '+slot, ts:new Date().toISOString(), data:JSON.parse(JSON.stringify(state))});
+    await pruneSnapshots();
   }catch(e){}
   driveBackupToday().catch(()=>{});   // also keep a dated copy in Drive, once a day
 }
 
 /* ----- in-app restore-a-previous-version UI ----- */
+/* keep: every version from the last 2 days, then the last one of each day
+   for 14 days, and the 10 newest safety copies (before a restore or merge) */
+async function pruneSnapshots(){
+  const all=(await snapAll()).sort((a,b)=>b.day.localeCompare(a.day));
+  const recent=new Date(Date.now()-2*864e5).toISOString().slice(0,10);
+  const keepDays=new Set(), del=[]; let safety=0;
+  for(const r of all){
+    const d=r.day.slice(0,10);
+    if(r.label){ if(++safety>10) del.push(r.day); continue; }
+    if(d>=recent){ keepDays.add(d); continue; }
+    if(keepDays.has(d)){ del.push(r.day); continue; }
+    keepDays.add(d);
+  }
+  const days=[...new Set(all.filter(r=>!r.label).map(r=>r.day.slice(0,10)))].sort().reverse();
+  const old=new Set(days.slice(SNAP_KEEP));
+  for(const r of all) if(!r.label&&old.has(r.day.slice(0,10))&&!del.includes(r.day)) del.push(r.day);
+  for(const k of del) await snapDel(k);
+}
 function rowsIn(d){ let n=0; (d&&d.trips||[]).forEach(t=>(t.vendors||[]).forEach(v=>n+=(v.rows||[]).filter(hasData).length)); return n; }
 /* every day we can restore: this device's own snapshots, plus the dated
    backups in Drive – which is how the phone gets a history at all */
@@ -1388,7 +1896,7 @@ async function openRestore(){
     html+='<p>בחר תאריך לשחזור. הנתונים הנוכחיים יוחלפו (אבל גם הם נשמרים כגרסה, אז אפשר לחזור)'
       +(driveOn?' – והשחזור ייכנס לתוקף <b>בכל המכשירים</b> המחוברים לאותו חשבון':'')+'.</p><div class="rst-list">';
     for(const r of all){ const d=(r.local&&r.local.data)||null;
-      const meta = d ? `${(d.trips||[]).length} נסיעות · ${rowsIn(d)} שורות` : 'מהגיבוי ב‑Drive';
+      const meta = (d ? `${(d.trips||[]).length} נסיעות · ${rowsIn(d)} שורות` : 'מהגיבוי ב‑Drive')+(r.local&&r.local.label?' · '+r.local.label:'');
       html+=`<div class="rst-item"><div><b>${r.day}</b> <span class="rst-meta">${meta}</span></div>`
         +`<button class="btn btn-sm btn-add" onclick="restoreSnapshot('${r.day}')">שחזר</button></div>`;
     }
@@ -1401,18 +1909,10 @@ async function openRestore(){
 function closeRestore(){ const ov=$('rstOverlay'); if(ov) ov.style.display='none'; }
 async function restoreSnapshot(day){
   const all=await restorableDays(); const r=all.find(x=>x.day===day); if(!r) return;
-  if(!confirm('לשחזר את הנתונים מהתאריך '+day+'?\nהנתונים הנוכחיים יוחלפו'
-    +(driveOn?' – בכל המכשירים המחוברים לחשבון.':'.'))) return;
   let data=r.local&&r.local.data;
   if(!data){ try{ data=await driveBackupRead(r.drive.id); }catch(e){ alert('לא ניתן לקרוא את הגיבוי מ‑Drive.'); return; } }
   if(!data||!data.trips) return;
-  state=migrateRows(JSON.parse(JSON.stringify(data)));
-  if(!state.activeTripId) state.activeTripId=state.trips[0]?.id;
-  // save() stamps savedAt with now, so this deliberately wins over what is in
-  // Drive – the other device pulls the restored data instead of undoing it
-  save(); render(); closeRestore(); showView('tracker');
-  if(driveOn){ try{ await driveForcePush(); }catch(e){} }
-  alert('שוחזרה הגרסה מ‑'+day+' ✓'+(driveOn?'\nהשחזור נשלח ל‑Drive ויופיע גם במכשירים האחרים.':''));
+  openRestorePreview(data,'גרסה מ‑'+day,(r.local&&r.local.ts)||'');
 }
 
 
@@ -1472,11 +1972,21 @@ async function driveFetch(url,opts,retry){
   const o=Object.assign({},opts); o.headers=Object.assign({Authorization:'Bearer '+driveToken},(opts&&opts.headers)||{});
   const r=await fetch(url,o);
   if(r.status===401&&!retry){ driveToken=null; idbDel('driveTok').catch(()=>{}); return driveFetch(url,opts,true); }
-  if(!r.ok) throw new Error('drive-'+r.status);
+  // Google's "slow down" (429, or 403 rate limit) and its own hiccups (5xx): wait and try again
+  const tries=(opts&&opts._tries)||0;
+  if((r.status===429||r.status>=500||(r.status===403&&/rateLimit/i.test(await r.clone().text().catch(()=>''))))&&tries<4){
+    await new Promise(res=>setTimeout(res,(1000<<tries)+Math.random()*500));
+    return driveFetch(url,Object.assign({},opts,{_tries:tries+1}),retry);
+  }
+  if(!r.ok){ const e=new Error('drive-'+r.status); e.status=r.status; throw e; }
   return r;
 }
 /* the file body: the state plus who wrote it and when */
-function drivePayload(){ return JSON.stringify({app:'gemstone-tracker', savedAt:state.savedAt||new Date().toISOString(), state}, null, 2); }
+function drivePayload(){
+  const st=Object.assign({},projectDoc(sync.doc,state),{savedAt:OLD_APP_GUARD});
+  return JSON.stringify({app:'gemstone-tracker', format:SYNC_FORMAT, savedAt:OLD_APP_GUARD, writtenAt:new Date().toISOString(),
+    device:sync.dev, state:st, doc:sync.doc});
+}
 function driveUnwrap(txt){
   const j=JSON.parse(txt);
   const s=j&&j.state?j.state:j;                       // also reads a plain state file from the old sync
@@ -1576,13 +2086,14 @@ async function driveMoveTo(file,parentId){
 }
 /* ---- certificate photos ride along in the same folder ---- */
 async function driveCertUpload(name,blob,trip){
-  if(!driveOn||driveNeedsAuth||!blob) return;
-  if(await driveFindByName(name)) return;                       // already up there
+  if(!driveOn||driveNeedsAuth||!blob) return false;
+  if(await driveFindByName(name)) return true;                  // already up there
   const parent=await driveCertFolder(trip||activeTrip()), b='gemCert'+Math.random().toString(36).slice(2);
   const head='--'+b+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'
     +JSON.stringify({name, parents:[parent]})+'\r\n--'+b+'\r\nContent-Type: '+(blob.type||'image/jpeg')+'\r\n\r\n';
   await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
     {method:'POST', headers:{'Content-Type':'multipart/related; boundary='+b}, body:new Blob([head,blob,'\r\n--'+b+'--'])});
+  return true;
 }
 async function driveCertDownload(name){
   if(!driveOn||driveNeedsAuth) return null;
@@ -1594,6 +2105,55 @@ async function driveCertDelete(name){
   const f=await driveFindByName(name); if(!f) return;
   await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id,{method:'DELETE'});
 }
+/* ---- photos waiting to reach Drive: retried on every sync until they land ---- */
+let certQLock=Promise.resolve();                 // one queue change at a time, so none is lost
+function certQueueEdit(fn){ return (certQLock=certQLock.then(async()=>{ let q=[]; try{ q=(await idbGet('certQueue'))||[]; }catch(e){} await idbSet('certQueue',fn(q)).catch(()=>{}); })); }
+function certQueueAdd(name){ return certQueueEdit(q=>q.includes(name)?q:q.concat(name)); }
+function certQueueDel(name){ return certQueueEdit(q=>q.filter(n=>n!==name)); }
+function tripOfCert(name){ return state.trips.find(t=>t.vendors.some(v=>v.rows.some(r=>r.cert===name)))||activeTrip(); }
+let certDraining=false;
+async function driveCertQueueDrain(){
+  if(!driveOn||driveNeedsAuth||certDraining) return;
+  certDraining=true;
+  try{
+    let q=[]; try{ q=(await idbGet('certQueue'))||[]; }catch(e){}
+    for(const name of q){
+      const blob=await certImgGet(name).catch(()=>null);
+      if(!blob){ await certQueueDel(name); continue; }        // nothing left to send
+      try{ if(await driveCertUpload(name,blob,tripOfCert(name))) await certQueueDel(name); }catch(e){ break; }   // offline again: try next sync
+    }
+  }finally{ certDraining=false; }
+}
+/* A removed photo isn't deleted from Drive straight away: it moves to the
+   trash folder for 30 days, in case the other device still uses it or the
+   row comes back. */
+const DRIVE_TRASH='trash', DRIVE_TRASH_DAYS=30;
+async function driveCertTrash(name){
+  if(!driveOn||driveNeedsAuth) return;
+  const f=await driveFindByName(name,'id,parents'); if(!f) return;
+  const trash=await driveSubFolder(DRIVE_TRASH, await driveFolder());
+  const from=(f.parents||[]).join(',');
+  await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id+'?addParents='+trash+(from?'&removeParents='+from:'')+'&fields=id',
+    {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({appProperties:{trashedAt:new Date().toISOString()}})});
+}
+function certInUse(name){ return state.trips.some(t=>t.vendors.some(v=>v.rows.some(r=>r.cert===name))); }
+/* once a day: empty what has sat in the trash folder for 30 days and nobody uses */
+async function driveTrashPurge(){
+  if(!driveOn||driveNeedsAuth) return;
+  let last=null; try{ last=await idbGet('trashPurge'); }catch(e){}
+  if(last===today()) return;
+  const trash=await driveSubFolder(DRIVE_TRASH, await driveFolder());
+  const q=encodeURIComponent("'"+trash+"' in parents and trashed=false");
+  const j=await (await driveFetch('https://www.googleapis.com/drive/v3/files?spaces=drive&fields=files(id,name,appProperties)&pageSize=200&q='+q)).json();
+  const cutoff=Date.now()-DRIVE_TRASH_DAYS*864e5;
+  for(const f of (j.files||[])){
+    const at=Date.parse((f.appProperties&&f.appProperties.trashedAt)||'');
+    if(certInUse(f.name)){ try{ await driveMoveTo(Object.assign({parents:[trash]},f), await driveCertFolder(tripOfCert(f.name))); }catch(e){} continue; }
+    if(isFinite(at)&&at<cutoff){ try{ await driveFetch('https://www.googleapis.com/drive/v3/files/'+f.id,{method:'DELETE'}); }catch(e){} }
+  }
+  idbSet('trashPurge',today()).catch(()=>{});
+}
+
 /* Put every photo where it belongs: upload the ones Drive never got, and move
    the ones sitting in the wrong folder (older versions dropped them all in the
    top-level folder, and renaming a trip renames its folder). */
@@ -1629,103 +2189,287 @@ async function driveCreateFile(){
     {method:'POST', headers:{'Content-Type':'multipart/related; boundary='+b}, body});
   return r.json();
 }
-/* adopt the remote copy into the app */
-function driveAdopt(s){
-  state=migrateRows(s);
-  if(!state.activeTripId) state.activeTripId=state.trips[0]&&state.trips[0].id;
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+/* adopt a merged doc into the app: project it for the screens, renumber any
+   clashes, and only touch the screen if something he can see changed */
+function adoptDoc(doc,notes){
+  const docBefore=JSON.stringify(sync.doc);
+  keepNonEmpty(doc);
+  sync.doc=doc;
+  const next=ensureIds(projectDoc(doc,state));
+  fixDuplicates(next,doc,sync.base,notes||[]);
+  commitInto(sync.doc,next,hlcNow);
+  const changedView=JSON.stringify(viewOf(state))!==JSON.stringify(viewOf(next));
+  if(changedView){ state=next; renderKeepingFocus(); }
+  if(changedView||JSON.stringify(sync.doc)!==docBefore){
+    try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }catch(e){}
+    persistSync();
+  }
+  if(notes&&notes.length) showSyncNotes(notes);
+  return changedView;
+}
+function viewOf(st){ const c=Object.assign({},st); delete c.savedAt; return c; }
+/* re-render without throwing him out of the cell he is typing in */
+function renderKeepingFocus(){
+  const a=document.activeElement, tr=a&&a.closest&&a.closest('#main tbody tr');
+  let pos=null;
+  if(tr&&a.tagName==='INPUT'){ pos={row:[...tr.parentNode.children].indexOf(tr), col:[...tr.querySelectorAll('input')].indexOf(a),
+    s:a.selectionStart, e:a.selectionEnd}; }
   render();
+  if(currentView==='ship') buildShipment();
+  if(!pos) return;
+  const ntr=document.querySelectorAll('#main tbody tr')[pos.row], inp=ntr&&ntr.querySelectorAll('input')[pos.col];
+  if(inp){ inp.focus(); try{ inp.setSelectionRange(pos.s,pos.e); }catch(e){} }
 }
-async function drivePull(force){
-  if(!driveOn||!driveFileId) return;
-  const meta=await (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'?fields=modifiedTime')).json();
-  if(!force && meta.modifiedTime===driveModified) return;              // nothing new on the other device
+let shownNotes=new Set();
+function showSyncNotes(notes){
+  const lines=describeNotes(notes,sync.doc).filter(l=>!shownNotes.has(l));
+  if(!lines.length) return;
+  lines.forEach(l=>shownNotes.add(l));
+  let box=$('syncNote');
+  if(!box){ box=document.createElement('div'); box.id='syncNote'; box.className='sync-note'; document.body.appendChild(box); }
+  box.innerHTML='<b>☁️ סנכרון בין המכשירים</b><div class="sn-lines"></div><button class="btn btn-sm btn-outline">הבנתי</button>';
+  box.querySelector('.sn-lines').textContent=lines.join('\n');
+  box.querySelector('button').onclick=()=>{ box.style.display='none'; };
+  box.style.display='block';
+}
+
+/* another tab of the app in this same browser saved: fold its edits in */
+window.addEventListener('storage',e=>{
+  if(e.key!==SYNC_KEY||!e.newValue) return;
+  let o=null; try{ o=JSON.parse(e.newValue); }catch(x){ return; }
+  if(!o||!o.doc||!o.doc.e) return;
+  flushTyping();
+  hlcSeenDoc(o.doc);
+  adoptDoc(mergeDocs(sync.doc,o.doc,null,[]),[]);
+});
+function flushTyping(){ if(dbt){ clearTimeout(dbt); dbt=null; save(); } }
+
+/* ============================================================
+   DRIVE-FIRST SYNC — one path between this device and Drive.
+   1. read Drive's version number (one tiny request)
+   2. if Drive changed since our last sync: download, merge stone by stone
+   3. if Drive doesn't already hold exactly the merged copy: upload it
+   4. if someone else wrote between our read and our write, their copy is
+      still in Drive's revision history: read it back, merge it, go again
+   A device's edits stay queued here (with their stamps) until Drive
+   confirms them, so closing the app or losing the connection loses nothing.
+   ============================================================ */
+let pendingSince=0, driveStatus='', driveAccount='', syncBusy=false, syncAgain=false, syncForce=false, syncRun=null;
+function metaVer(m){ return m&&(m.version?'v'+m.version:(m.modifiedTime||'')); }
+async function driveMeta(){
+  return (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'?fields=id,version,modifiedTime,trashed')).json();
+}
+/* what is in the file: our format, an older app's plain state, nothing, or junk */
+function parseRemote(txt){
+  if(!txt||!txt.trim()) return {empty:true};
+  let j; try{ j=JSON.parse(txt); }catch(e){ return {corrupt:true}; }
+  if(j&&j.format>=2&&j.doc&&j.doc.e) return {doc:j.doc};
+  const s=j&&j.state?j.state:j;
+  if(!s||!Array.isArray(s.trips)) return {corrupt:true};
+  return {old:migrateRows(ensureIds(clone(s)))};
+}
+/* An older version of the app wrote a plain copy. Work out what it changed
+   compared to the copy we last synced, and stamp those changes as new. What
+   it lacks is NOT taken as deleted: an old tab left open is usually just out
+   of date, and treating its gaps as deletes is exactly how data got lost. */
+function oldToDoc(st){
+  if(sync.base){ const d=clone(sync.base); commitInto(d,st,hlcNow,true); return d; }
+  const d=emptyDoc(); commitInto(d,st,()=>''); return d;
+}
+async function driveRevisions(){
+  const j=await (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'/revisions?fields=revisions(id,modifiedTime)&pageSize=200')).json();
+  return j.revisions||[];
+}
+async function driveRevisionText(rid_){
+  return (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'/revisions/'+rid_+'?alt=media')).text();
+}
+async function driveRead(){
   const txt=await (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'?alt=media')).text();
-  driveModified=meta.modifiedTime;
-  const remote=txt.trim()?driveUnwrap(txt):null;
-  if(!remote){ await drivePush(true); return; }                        // empty/foreign file: seed it
-  if(!state.savedAt || (remote.savedAt||'')>state.savedAt){ driveAdopt(remote); renderDriveUI('synced'); }
-  else if((remote.savedAt||'')<state.savedAt) await drivePush(true);   // ours is newer – put it back
+  const r=parseRemote(txt);
+  if(!r.corrupt) return r;
+  // a half-written or damaged file: fall back to the newest earlier version that reads
+  try{ const revs=await driveRevisions();
+    for(const rv of revs.slice(0,-1).reverse().slice(0,5)){
+      const p=parseRemote(await driveRevisionText(rv.id)); if(p.doc||p.old) return p; } }catch(e){}
+  return r;
 }
-function scheduleDrivePush(){
-  if(!driveOn||driveNeedsAuth) return;
-  clearTimeout(drivePushTimer); drivePushTimer=setTimeout(()=>drivePush().catch(()=>renderDriveUI('error')),1500);
+function remoteDocOf(r){ return r.doc ? r.doc : r.old ? oldToDoc(r.old) : null; }
+async function driveUpload(){
+  const r=await driveFetch('https://www.googleapis.com/upload/drive/v3/files/'+driveFileId+'?uploadType=media&fields=id,version,modifiedTime',
+    {method:'PATCH', headers:{'Content-Type':'application/json; charset=UTF-8'}, body:drivePayload()});
+  return r.json();
 }
-/* push our copy over whatever is in Drive, for a deliberate restore. A push
-   already on the way would otherwise make this one a silent no-op. */
-async function driveForcePush(){
-  clearTimeout(drivePushTimer);
-  for(let i=0;driveBusy&&i<150;i++) await new Promise(r=>setTimeout(r,200));
-  await drivePush(true);
+/* our write landed on top of someone else's: read theirs back from the history */
+async function driveRecoverOverwritten(before){
+  let revs=[]; try{ revs=await driveRevisions(); }catch(e){ return; }
+  const theirs=revs.slice(0,-1).filter(rv=>!before.modifiedTime||(rv.modifiedTime||'')>before.modifiedTime);
+  for(const rv of theirs){
+    try{ const d=remoteDocOf(parseRemote(await driveRevisionText(rv.id)));
+      if(d){ hlcSeenDoc(d); const notes=[]; adoptDoc(mergeDocs(sync.doc,d,sync.base,notes),notes); } }catch(e){}
+  }
 }
-async function drivePush(skipGuard){
-  if(!driveOn||!driveFileId) return;
-  if(driveBusy){ scheduleDrivePush(); return; }      // try again once the current one is done, rather than dropping this save
-  driveBusy=true;
-  try{
-    if(!skipGuard&&driveModified){
-      const meta=await (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'?fields=modifiedTime')).json();
-      if(meta.modifiedTime!==driveModified){                           // another device wrote behind our back
-        const txt=await (await driveFetch('https://www.googleapis.com/drive/v3/files/'+driveFileId+'?alt=media')).text();
-        const remote=txt.trim()?driveUnwrap(txt):null;
-        driveModified=meta.modifiedTime;
-        if(remote && (remote.savedAt||'')>(state.savedAt||'')){        // theirs is newer – never clobber it
-          driveAdopt(remote); renderDriveUI('synced');
-          alert('נטענו נתונים עדכניים יותר ממכשיר אחר ☁️');
-          return;
-        }
+/* the file was deleted or trashed by hand: put it back from what this device holds */
+async function driveRelink(){
+  const f=await driveFindFile();
+  if(f){ driveFileId=f.id; driveLink=f.webViewLink||driveLink; }
+  else{ const c=await driveCreateFile(); driveFileId=c.id; driveLink=c.webViewLink||('https://drive.google.com/file/d/'+c.id+'/view'); }
+  sync.ver=null; sync.base=null; sync.fileId=driveFileId; persistSync();
+  await idbSet('drive',{fileId:driveFileId, link:driveLink}).catch(()=>{});
+}
+async function syncOnce(force){
+  let meta;
+  try{ meta=await driveMeta(); }
+  catch(e){ if(e.status===404){ await driveRelink(); syncAgain=true; return; } throw e; }
+  if(meta.trashed){ await driveRelink(); syncAgain=true; return; }
+  const ver=metaVer(meta);
+  if(!force && sync.base && ver===sync.ver && pendingCount()===0) return;     // nothing new either way
+  let remote=null;
+  if(force || !sync.base || ver!==sync.ver){
+    remote=await driveRead();
+    const rdoc=remoteDocOf(remote);
+    if(rdoc){
+      flushTyping();
+      hlcSeenDoc(rdoc);
+      if(!sync.base && rowsIn(state)===0){
+        // a fresh device with nothing typed in it: take Drive's copy as it is, so
+        // its empty starter trip doesn't land on every other device
+        adoptDoc(clone(rdoc),[]);
+      }else{
+        if(!sync.base) await safetyCopy('לפני מיזוג ראשון');   // first meeting: keep this device's copy aside
+        const notes=[]; adoptDoc(mergeDocs(sync.doc,rdoc,sync.base,notes),notes);
       }
     }
-    const r=await driveFetch('https://www.googleapis.com/upload/drive/v3/files/'+driveFileId+'?uploadType=media&fields=id,modifiedTime',
-      {method:'PATCH', headers:{'Content-Type':'application/json; charset=UTF-8'}, body:drivePayload()});
-    driveModified=(await r.json()).modifiedTime;
-    renderDriveUI('synced');
-  }finally{ driveBusy=false; }
+  }
+  const driveHasIt = remote ? !!(remote.doc && docsEqual(remote.doc,sync.doc)) : pendingCount()===0;
+  if(driveHasIt){ sync.ver=ver; sync.base=clone(sync.doc); persistSync(); return; }
+  const sent=clone(sync.doc);
+  const r=await driveUpload();
+  if(meta.version && r.version && Number(r.version)>Number(meta.version)+1){
+    await driveRecoverOverwritten(meta);
+    syncAgain=true;
+  }
+  sync.ver=metaVer(r); sync.base=sent; persistSync();
+}
+/* the only way in: serialised, so two syncs never interleave */
+function driveSync(force){
+  if(!driveOn||!driveFileId||driveNeedsAuth){ renderDriveUI(); return Promise.resolve(); }
+  if(force) syncForce=true;
+  if(syncBusy){ syncAgain=true; return syncRun; }
+  syncBusy=true; driveBusy=true; renderDriveUI('syncing');
+  syncRun=(async()=>{
+    try{
+      let n=0;
+      do{ syncAgain=false; const f=syncForce; syncForce=false; await syncOnce(f); }while(syncAgain && ++n<5);
+      driveStatus='synced';
+      driveCertQueueDrain().catch(()=>{});
+    }catch(e){
+      if(/auth|popup|gis/i.test(String(e&&e.message))){ driveNeedsAuth=true; driveToken=null; }
+      driveStatus = (!navigator.onLine||e instanceof TypeError||/offline|Failed to fetch/i.test(String(e&&e.message))) ? 'offline' : 'error';
+    }finally{ syncBusy=false; driveBusy=false; renderDriveUI(); }
+  })();
+  return syncRun;
+}
+/* kept under their old names: other parts of the app (and his habits) call these */
+function drivePull(force){ return driveSync(force); }
+function drivePush(){ return driveSync(); }
+function driveForcePush(){ clearTimeout(drivePushTimer); return driveSync(); }
+function scheduleDrivePush(){
+  if(!pendingSince) pendingSince=Date.now();          // for the "changes waiting for 10 minutes" reminder
+  if(!driveOn||driveNeedsAuth){ renderDriveUI(); return; }
+  clearTimeout(drivePushTimer); drivePushTimer=setTimeout(()=>driveSync(),1500);
+  renderDriveUI();
+}
+/* a copy of this device's data, kept aside before anything big happens to it */
+async function safetyCopy(label){
+  const at=new Date(), key=today()+' '+String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0')+' · '+label;
+  try{ await snapPut({day:key, ts:at.toISOString(), label, data:clone(state)}); await pruneSnapshots(); }catch(e){}
+  return key;
+}
+
+async function driveWhoAmI(){
+  try{ const j=await (await driveFetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)')).json();
+    return (j&&j.user&&(j.user.emailAddress||j.user.displayName))||''; }catch(e){ return ''; }
 }
 async function connectDrive(){
   if(!DRIVE_SUPPORTED){ alert('כדי לסנכרן צריך לפתוח את האפליקציה מהקישור באינטרנט (לא מקובץ שהורד למחשב).'); return; }
+  const ask=$('driveAsk'); if(ask) ask.style.display='none';
   try{
     await driveAuth(true);
+    const who=await driveWhoAmI();
+    let before=null; try{ before=await idbGet('driveAccount'); }catch(e){}
+    if(who&&before&&before!==who&&!confirm('המכשיר הזה היה מחובר קודם לחשבון '+before+', ועכשיו נבחר החשבון '+who+'.\nהנתונים של שני החשבונות לא מתערבבים. להמשיך עם '+who+'?')){
+      driveToken=null; return; }
     let f=await driveFindFile();
+    if(!f && sync.base && rowsIn(state)>0 &&
+       !confirm('בחשבון '+(who||'הזה')+' אין עדיין נתונים של האפליקציה.\nאם הנתונים שלך נמצאים בחשבון Google אחר – לחץ ביטול והתחבר אליו.\nלחיצה על אישור תעלה לחשבון הזה את הנתונים שבמכשיר.')){
+      driveToken=null; return; }
     if(!f) f=await driveCreateFile();
-    driveFileId=f.id; driveModified=null; driveOn=true;
+    if(sync.fileId!==f.id){ sync.base=null; sync.ver=null; }      // a different file: nothing in common with it yet
+    sync.fileId=f.id; persistSync();
+    driveFileId=f.id; driveOn=true; driveNeedsAuth=false; driveAccount=who;
     driveLink=f.webViewLink||('https://drive.google.com/file/d/'+f.id+'/view');
-    await idbSet('drive',{fileId:driveFileId, link:driveLink});
-    await drivePull(true);
-    renderDriveUI('synced');
+    await idbSet('drive',{fileId:driveFileId, link:driveLink, account:who});
+    if(who) idbSet('driveAccount',who).catch(()=>{});
+    await driveSync(true);
+    renderDriveUI();
     driveCertTidyOnce().catch(()=>{});
     driveBackupToday().catch(()=>{});
-    alert('מחובר ל‑Google Drive ✓\n\nנוצרה ב"הדרייב שלי" תיקייה בשם "'+DRIVE_FOLDER+'", ובתוכה הקובץ '+DRIVE_FILENAME+' וגם תמונות התעודות.\nאפשר תמיד להגיע אליה מכפתור "📂 הצג ב‑Drive" שבתפריט.\n\nכדי לסנכרן גם את הטלפון: פותחים שם את אותו קישור ומתחברים לאותו חשבון Google.');
+    alert('מחובר ל‑Google Drive ✓'+(who?' ('+who+')':'')+'\n\nנוצרה ב"הדרייב שלי" תיקייה בשם "'+DRIVE_FOLDER+'", ובתוכה הקובץ '+DRIVE_FILENAME+' וגם תמונות התעודות.\nאפשר תמיד להגיע אליה מכפתור "📂 הצג ב‑Drive" שבתפריט.\n\nכדי לסנכרן מכשיר נוסף – התחברו בו לאותו חשבון.');
   }catch(e){
-    driveOn=false; renderDriveUI();
+    if(!driveFileId) driveOn=false; renderDriveUI();
     alert('לא הצלחנו להתחבר ל‑Google Drive.\n('+((e&&e.message)||e)+')');
   }
 }
-async function disconnectDrive(){
-  if(!confirm('לנתק את הסנכרון עם Google Drive? הנתונים יישארו במכשיר וגם בקובץ שב‑Drive.')) return;
+/* There is no "work without Drive" mode any more: that is how a device ended up
+   with a copy of its own. Switching account is still possible. */
+async function switchDriveAccount(){
+  if(!confirm('להתחבר לחשבון Google אחר?\nהנתונים שבמכשיר נשמרים, והשינויים שעוד לא נשלחו יישלחו לחשבון שתבחר.')) return;
+  await disconnectDrive(true);
+  await connectDrive();
+}
+async function disconnectDrive(quiet){
+  if(!quiet && !confirm('לנתק את הסנכרון עם Google Drive? הנתונים יישארו במכשיר וגם בקובץ שב‑Drive.')) return;
   driveOn=false; driveFileId=null; driveLink=''; driveFolderId=null; _tripFolders=Object.create(null);
-  driveModified=null; driveToken=null; driveNeedsAuth=false;
+  driveToken=null; driveNeedsAuth=false; driveAccount='';
   await idbDel('drive'); await idbDel('driveTok').catch(()=>{}); renderDriveUI();
 }
+function syncChipText(status){
+  const n=pendingCount();
+  if(status==='syncing'||(syncBusy&&!status)) return '🔄 מסנכרן… <b>'+DRIVE_FILENAME+'</b>';
+  if(driveStatus==='offline') return '📴 אין חיבור'+(n?' – '+n+' שינויים ממתינים':'')+' · <b>'+DRIVE_FILENAME+'</b>';
+  if(driveStatus==='error'||status==='error') return '⚠️ תקלה בסנכרון'+(n?' – '+n+' שינויים ממתינים':'')+' · <b>'+DRIVE_FILENAME+'</b>';
+  if(n) return '⏳ '+n+' שינויים ממתינים · <b>'+DRIVE_FILENAME+'</b>';
+  return '☁️ מסונכרן: <b>'+DRIVE_FILENAME+'</b>';
+}
+function renderDriveBanner(){
+  const b=$('driveBanner'); if(!b) return;
+  let html='';
+  if(DRIVE_SUPPORTED && !driveOn) html='⚠️ האפליקציה לא מחוברת ל‑Google Drive – הנתונים נשמרים רק במכשיר הזה ולא יגיעו למכשירים האחרים. <button class="btn btn-sm btn-amber" onclick="connectDrive()">☁️ התחבר ל‑Drive</button>';
+  else if(driveOn && driveNeedsAuth) html='⚠️ החיבור ל‑Google Drive פג'+(pendingCount()?' – '+pendingCount()+' שינויים ממתינים ויישלחו אחרי ההתחברות':'')+'. <button class="btn btn-sm btn-amber" onclick="connectDrive()">☁️ התחבר מחדש</button>';
+  b.innerHTML=html; b.style.display=html?'':'none';
+}
 function renderDriveUI(status){
+  renderDriveBanner();
   const el=$('driveUI'); if(!el) return; el.innerHTML='';
   if(!DRIVE_SUPPORTED){
     el.innerHTML='<span class="sync-chip" title="הסנכרון עובד רק כשפותחים את האפליקציה מהקישור באינטרנט">☁️ פתחו מהקישור כדי לסנכרן</span>';
     return;
   }
   if(driveOn&&!driveNeedsAuth){
-    el.innerHTML=`<span class="sync-chip" title="הנתונים נשמרים אוטומטית לקובץ ${DRIVE_FILENAME} ב‑Google Drive שלך, ומסתנכרנים לכל מכשיר שמחובר לאותו חשבון.">${status==='error'?'⚠️':'☁️'} מסונכרן: <b>${DRIVE_FILENAME}</b></span>`;
+    el.innerHTML=`<span class="sync-chip" title="Google Drive מחזיק את העותק הראשי. כל שינוי נשלח אליו תוך שנייה‑שתיים ומשתלב עם השינויים מהמכשירים האחרים, אבן אחרי אבן.">${syncChipText(status)}</span>`
+      +(driveAccount?`<span class="sync-acct" title="חשבון Google שאליו מחובר המכשיר הזה">${escapeHtml(driveAccount)}</span>`:'');
     const o=document.createElement('button'); o.className='btn btn-ghost btn-sm'; o.textContent='📂 הצג ב‑Drive';
     o.title='פתיחת הקובץ gemstones.json ב‑Google Drive, בחלון חדש.'; o.onclick=()=>window.open(driveLink,'_blank','noopener');
     el.appendChild(o);
     const r=document.createElement('button'); r.className='btn btn-ghost btn-sm'; r.textContent='רענן';
     r.title='טעינת הנתונים העדכניים ביותר מ‑Drive, וסידור תמונות התעודות בתיקיות של הנסיעות.';
-    r.onclick=()=>drivePull(true).then(()=>driveCertBackfill()).catch(()=>renderDriveUI('error'));
-    const d=document.createElement('button'); d.className='btn btn-ghost btn-sm'; d.textContent='נתק'; d.onclick=disconnectDrive;
+    r.onclick=()=>driveSync(true).then(()=>driveCertBackfill()).catch(()=>renderDriveUI('error'));
+    const d=document.createElement('button'); d.className='btn btn-ghost btn-sm'; d.textContent='החלף חשבון';
+    d.title='התחברות לחשבון Google אחר. הנתונים שבמכשיר נשמרים.'; d.onclick=switchDriveAccount;
     el.appendChild(r); el.appendChild(d);
   }else if(driveOn&&driveNeedsAuth){
     const b=document.createElement('button'); b.className='btn btn-amber'; b.textContent='☁️ התחבר מחדש ל‑Google Drive';
-    b.title='ההרשאה פגה. התחברות מחדש תטען את הנתונים העדכניים.'; b.onclick=connectDrive;
+    b.title='ההרשאה פגה. השינויים שבמכשיר ממתינים ויישלחו אחרי ההתחברות.'; b.onclick=connectDrive;
     el.appendChild(b);
   }else{
     const b=document.createElement('button'); b.className='btn btn-ghost'; b.textContent='☁️ סנכרן עם Google Drive';
@@ -1737,33 +2481,89 @@ async function initDrive(){
   renderDriveUI();
   if(!DRIVE_SUPPORTED) return;
   let saved=null; try{ saved=await idbGet('drive'); }catch(e){}
-  if(!saved||!saved.fileId) return;
-  driveFileId=saved.fileId; driveLink=saved.link||('https://drive.google.com/file/d/'+saved.fileId+'/view');
-  driveOn=true; renderDriveUI('synced');
+  if(!saved||!saved.fileId){ renderDriveUI(); showDriveStartPrompt(); return; }
+  driveFileId=saved.fileId; driveAccount=saved.account||'';
+  driveLink=saved.link||('https://drive.google.com/file/d/'+saved.fileId+'/view');
+  if(sync.fileId!==driveFileId){ sync.fileId=driveFileId; sync.base=null; sync.ver=null; persistSync(); }
+  driveOn=true; renderDriveUI('syncing');
   // Reuse the token from last time if it is still alive. Asking Google for a new
   // one opens a popup, so doing it on every refresh looked like being logged out.
   try{ const tk=await idbGet('driveTok');
     if(tk&&tk.t&&tk.e>Date.now()){ driveToken=tk.t; driveTokenExp=tk.e; } }catch(e){}
   try{ if(!driveToken) await driveAuth(false); }
   catch(e){ driveToken=null; driveNeedsAuth=true; renderDriveUI(); return; }
-  // a pull that fails is just a bad moment on the network – stay connected
-  try{ await drivePull(true); renderDriveUI('synced'); }catch(e){ renderDriveUI('error'); }
+  // Drive first: what is in Drive is merged in before he starts working
+  await driveSync(true);
   driveCertTidyOnce().catch(()=>{});      // sort the photos into their folders, once per device
   driveBackupToday().catch(()=>{});        // the day's version shouldn't wait for him to type something
+  driveTrashPurge().catch(()=>{});
 }
 /* pick up the other device's edits when he comes back to the app, and flush ours when he leaves */
 document.addEventListener('visibilitychange',()=>{
   if(!driveOn||driveNeedsAuth) return;
-  if(document.visibilityState==='visible') drivePull().catch(()=>{});
-  else { clearTimeout(drivePushTimer); drivePush().catch(()=>{}); }
+  if(document.visibilityState==='visible') driveSync().catch(()=>{});
+  else { flushTyping(); clearTimeout(drivePushTimer); driveSync().catch(()=>{}); }
 });
+window.addEventListener('online',()=>{ if(driveOn&&!driveNeedsAuth) driveSync().catch(()=>{}); });
 /* ...and keep checking while he's looking at it – otherwise a laptop left open
-   on screen never notices what he just did on the phone. A pull is one cheap
+   on screen never notices what he just did on the phone. A check is one cheap
    metadata call unless something actually changed. */
 const DRIVE_POLL_MS=30000;
 setInterval(()=>{
-  if(driveOn&&!driveNeedsAuth&&!driveBusy&&document.visibilityState==='visible') drivePull().catch(()=>{});
+  if(driveOn&&!driveNeedsAuth&&!syncBusy&&document.visibilityState==='visible') driveSync().catch(()=>{});
 },DRIVE_POLL_MS);
+
+/* ============================================================
+   KEEPING HIM AWARE when Drive is not in the loop.
+   - a banner that stays at the top (renderDriveBanner)
+   - when the app opens without Drive: a window he has to answer
+   - every 2 minutes while still not connected: a notice slides in at the
+     bottom, without taking him out of the cell he is typing in
+   - no internet is different from "not connected": the notice only starts
+     once changes have been waiting for 10 minutes, so a flight isn't a nag
+   ============================================================ */
+const DRIVE_NAG_MS=120000, OFFLINE_NAG_AFTER_MS=600000;
+function driveProblem(){
+  if(!DRIVE_SUPPORTED) return '';
+  if(!driveOn) return 'off';
+  if(driveNeedsAuth) return 'auth';
+  if(pendingCount()>0){ if(!pendingSince) pendingSince=Date.now(); }
+  else pendingSince=0;
+  if((driveStatus==='offline'||driveStatus==='error') && pendingSince && Date.now()-pendingSince>OFFLINE_NAG_AFTER_MS) return 'offline';
+  return '';
+}
+function showDriveNag(kind){
+  let t=$('driveNag');
+  if(!t){ t=document.createElement('div'); t.id='driveNag'; t.className='drive-nag'; document.body.appendChild(t); }
+  const n=pendingCount();
+  const txt = kind==='off' ? '⚠️ לא מחובר ל‑Google Drive – מה שמוקלד עכשיו נשמר רק במכשיר הזה ולא יגיע למכשירים האחרים.'
+    : kind==='auth' ? '⚠️ החיבור ל‑Google Drive פג'+(n?' – '+n+' שינויים ממתינים':'')+'. צריך להתחבר מחדש.'
+    : '📴 אין חיבור לאינטרנט כבר יותר מ‑10 דקות – '+n+' שינויים ממתינים ויישלחו כשהחיבור יחזור.';
+  t.innerHTML='<span class="dn-msg"></span>'+(kind==='offline'?'':' <button class="btn btn-sm btn-amber">☁️ התחבר עכשיו</button>')+' <button class="btn btn-sm btn-ghost dn-x">✕</button>';
+  t.querySelector('.dn-msg').textContent=txt;
+  const c=t.querySelector('.btn-amber'); if(c) c.onclick=()=>{ t.style.display='none'; connectDrive(); };
+  t.querySelector('.dn-x').onclick=()=>{ t.style.display='none'; };
+  t.style.display='flex';
+  clearTimeout(t._hide); t._hide=setTimeout(()=>{ t.style.display='none'; },20000);
+}
+function showDriveStartPrompt(){
+  let ov=$('driveAsk');
+  if(!ov){ ov=document.createElement('div'); ov.id='driveAsk'; ov.className='rst-overlay'; document.body.appendChild(ov); }
+  ov.innerHTML='<div class="rst-box"><h2>☁️ האפליקציה לא מחוברת ל‑Google Drive</h2>'
+    +'<p>בלי החיבור, מה שתקליד נשמר <b>רק במכשיר הזה</b>: הוא לא יגיע לטלפון או למחשב השני, ולא יהיה לו גיבוי ב‑Drive.</p>'
+    +'<p>מתחברים פעם אחת, עם אותו חשבון Google בכל המכשירים.</p>'
+    +'<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px"><button class="btn btn-sm btn-outline" id="driveAskLater">אחר כך</button>'
+    +'<button class="btn btn-add" id="driveAskNow">התחבר עכשיו</button></div></div>';
+  ov.style.display='flex';
+  $('driveAskLater').onclick=()=>{ ov.style.display='none'; };
+  $('driveAskNow').onclick=()=>{ ov.style.display='none'; connectDrive(); };
+}
+setInterval(()=>{
+  const k=driveProblem(); if(!k) return;
+  if(document.visibilityState!=='visible') return;
+  showDriveNag(k);
+  renderDriveBanner();
+},DRIVE_NAG_MS);
 
 async function initSync(){
   initDrive();
@@ -1797,7 +2597,7 @@ function showView(view){            // 'tracker' | 'preview' | 'stats' | 'ship' 
   $('statsView').style.display = view==='stats' ? 'block' : 'none';
   // shown first, then built: the To box measures itself, and a hidden box measures 0
   $('shipView').style.display = view==='ship' ? 'block' : 'none';
-  if(view==='ship') buildShipment();            // always rebuilt – totals are live
+  if(view==='ship') buildShipmentReserved();    // always rebuilt – totals are live
   if(view==='guide' && !guideBuilt){ buildGuide(); guideBuilt=true; }
   $('guideView').style.display = view==='guide' ? 'block' : 'none';
   if(view==='history') buildHistory();          // always rebuilt – data is live
@@ -2058,7 +2858,19 @@ function growShipTo(el){ if(!el) return; el.style.height='auto'; el.style.height
 function gotoShipTrip(id){
   if(!id || id===state.activeTripId) return;
   state.activeTripId=id; save(); render();   // keep the rest of the app in sync
+  buildShipmentReserved();
+}
+/* A trip's first invoice takes the next running number. With two devices that
+   could hand out the same number twice, so Drive is checked right before the
+   number is taken, and the number is sent to Drive straight after. */
+async function buildShipmentReserved(){
+  const t=activeTrip(), fresh=!(t.shipment&&t.shipment.number);
+  if(!fresh||!driveOn||driveNeedsAuth){ buildShipment(); return; }
+  $('shipView').innerHTML='<p style="padding:24px">⏳ בודק ב‑Google Drive את מספר החשבונית הבא…</p>';
+  try{ await driveSync(); }catch(e){}
+  if(currentView!=='ship') return;
   buildShipment();
+  driveSync().catch(()=>{});
 }
 function buildShipment(){
   const trip=activeTrip(), s=shipment(trip), t=shipTotals(trip);
@@ -2280,20 +3092,27 @@ function buildGuide(){
   `,null)}
 
   ${guideStep(16,'גיבוי ושחזור ידני',`
-    <p><b>💾 גיבוי הכל</b> שומר קובץ אחד עם <b>כל</b> הנסיעות והנתונים. <b>↺ שחזור גיבוי</b> טוען קובץ כזה בחזרה – ושים לב, זה <b>דורס</b> את כל מה שיש כרגע באפליקציה.</p>
+    <p><b>💾 גיבוי הכל</b> שומר קובץ אחד עם <b>כל</b> הנסיעות והנתונים. בשם הקובץ יש גם התאריך וגם <b>השעה</b> (למשל <bdi>gemstones_backup_2026-10-15_0912.json</bdi>), כך שאי אפשר להתבלבל בין שני גיבויים מאותו יום.</p>
+    <p><b>↺ שחזור גיבוי</b> טוען קובץ כזה – ולפני שמשהו משתנה, מופיע חלון שמראה <b>מה יש בקובץ</b>: מתי נשמר, כמה נסיעות, אבנים ותמונות, ולכל נסיעה – כמה אבנים יש לכל ספק. אחר כך בוחרים:</p>
+    <ul>
+      <li><b>החזר את מה שחסר (מומלץ)</b> – מחזיר רק נסיעות, ספקים ואבנים שנעלמו, ותאים ריקים (כולל קישור לתמונת תעודה) שבגיבוי היו מלאים. <b>שום דבר שקיים עכשיו לא נמחק ולא משתנה.</b></li>
+      <li><b>החלף הכל בגיבוי</b> – הנתונים יהיו בדיוק כמו בגיבוי. מה שנוסף אחרי הגיבוי נעלם.</li>
+    </ul>
+    <p>בשני המקרים נשמר עותק של המצב <b>שלפני השחזור</b>, ומיד אחרי השחזור מופיע כפתור <b>↶ בטל שחזור</b>. העותק הזה מופיע גם ב‑↩️ שחזר גרסה קודמת.</p>
     <p>כדאי ללחוץ גיבוי מדי פעם, ובמיוחד לפני שמוחקים נסיעה או ספק.</p>
   `,null,{tip:'לפני שאני מוחק משהו – קודם גיבוי. שנייה אחת, והראש שקט.'})}
 
   ${guideStep(17,'↩️ שחזור גרסה קודמת – רשת הביטחון',`
     <p><b>הסנכרון הוא לא גיבוי.</b> הוא שומר תמיד <b>עותק אחד – המצב הנוכחי</b>. אם נמחק משהו בטעות, המחיקה מגיעה גם לטלפון תוך שניות. בשביל זה קיים <b>↩️ שחזר גרסה קודמת</b>.</p>
-    <p>האפליקציה שומרת לבד <b>גרסה אחת ליום</b>, בשני מקומות:</p>
+    <p>האפליקציה שומרת גרסאות לבד, בשני מקומות:</p>
     <ul>
-      <li><b>במכשיר עצמו</b> – 14 ימים אחורה.</li>
+      <li><b>במכשיר עצמו</b> – גרסה כל 4 שעות ביומיים האחרונים, ואחר כך גרסה ליום, 14 ימים אחורה. ובנוסף עותק אוטומטי <b>לפני כל שחזור</b>.</li>
       <li><b>ב‑Google Drive</b> – בתיקייה <b>backups</b>, 30 ימים אחורה (רק כשמחוברים לסנכרון).</li>
     </ul>
     <p>בחלון מופיעים <b>שני המקורות יחד</b>, לפי תאריך. לכן אפשר לשחזר <b>מהטלפון</b> גרסה שנשמרה במחשב – מה שלא היה אפשרי קודם.</p>
     <p>כשמחוברים ל‑Drive, השחזור <b>חל על כל המכשירים</b>: מה ששוחזר במחשב נדחף ל‑Drive והטלפון מקבל אותו. אחרת מכשיר אחד היה מחזיר בשקט את הנתונים הישנים.</p>
-    <p><b>מתי נשמרת הגרסה היומית?</b> כשפותחים את האפליקציה, וגם אחרי השינוי הראשון באותו יום. פעם ביום, לא בכל לחיצה – אין מה לחכות או ללחוץ.</p>
+    <p>גם כאן, לפני השחזור רואים מה יש בגרסה, ובוחרים בין <b>החזר את מה שחסר</b> לבין <b>החלף הכל</b> – בדיוק כמו בשחזור מקובץ.</p>
+    <p><b>מתי נשמרת הגרסה ב‑Drive?</b> כשפותחים את האפליקציה, וגם אחרי השינוי הראשון באותו יום. אין מה לחכות או ללחוץ.</p>
   `,'backup',{tip:'טעיתי ומחקתי ספק שלם. שתי לחיצות – והכול חזר. גם בטלפון.'})}
 
   ${guideStep(18,'☁️ סנכרון בין המחשב לטלפון',`
@@ -2315,12 +3134,21 @@ function buildGuide(){
     <p>תמונת תעודה שצולמה במחשב מופיעה בטלפון כשנכנסים לשורה שלה (היא נמשכת מ‑Drive בפעם הראשונה, ואז נשמרת גם במכשיר).</p>
     <p><b>מתי הנתונים עוברים?</b> שמירה נשלחת ל‑Drive תוך שנייה‑שתיים מכל שינוי. בכיוון השני, האפליקציה בודקת אם יש חדש: <b>כל 30 שניות</b> כשהמסך פתוח, <b>בכל פעם שחוזרים אליה</b> (מעבר בין חלונות או פתיחת האפליקציה בטלפון), ובלחיצה על <b>רענן</b>.</p>
     <p>לכן אם עורכים בטלפון ומסתכלים על המחשב באותו רגע – ייתכן שיעברו כמה שניות עד שזה יופיע. אפשר תמיד ללחוץ <b>רענן</b> ולא לחכות.</p>
-    <p>אם ערכתם בשני מכשירים במקביל – נשמרת <b>הגרסה האחרונה שנשמרה</b>. האפליקציה בודקת לפני כל שמירה אם יש ב‑Drive משהו חדש יותר, ואם כן – היא <b>טוענת אותו במקום לדרוס אותו</b>.</p>
+    <p><b>Google Drive מחזיק את העותק הראשי.</b> כל מכשיר שומר עותק עבודה, כדי שהאפליקציה תעבוד מהר וגם בלי אינטרנט, אבל העותק הזה <b>אף פעם לא מודבק מעל</b> מה שב‑Drive: השינויים <b>משתלבים אבן אחרי אבן</b>. אם בטלפון שיניתם משקל ובמחשב הוספתם ספק – שניהם נשמרים.</p>
+    <ul>
+      <li><b>אותו שדה באותה אבן שונה בשני המכשירים</b> – נשמר השינוי המאוחר יותר, ומופיעה הודעה קטנה שאומרת איזה ערך נשמר ואיזה הוחלף.</li>
+      <li><b>אבן נמחקה במכשיר אחד ושונתה בשני</b> – האבן נשארת (עדיף לא לאבד מידע), ומופיעה הודעה. אם צריך, מוחקים אותה שוב.</li>
+      <li><b>שני המכשירים הוסיפו שורה באותו רגע</b> וקיבלו אותה סריה – השורה השנייה מקבלת את המספר הבא, עם הודעה. אותו דבר למספר חשבונית משלוח.</li>
+    </ul>
+    <p>בתפריט רואים תמיד את מצב הסנכרון: <b>☁️ מסונכרן</b>, <b>⏳ שינויים ממתינים</b> או <b>📴 אין חיבור</b> – ואז השינויים נשמרים במכשיר ונשלחים לבד כשהחיבור חוזר, גם אם סוגרים את האפליקציה בינתיים.</p>
+    <p><b>אם האפליקציה לא מחוברת ל‑Drive</b> – בפתיחה מופיע חלון שמבקש להתחבר, למעלה מופיע פס צהוב שנשאר, וכל 2 דקות קופצת למטה תזכורת. בלי חיבור, מה שמוקלד נשאר רק במכשיר הזה.</p>
     <h4 style="margin:14px 0 6px;color:var(--accent-d)">דברים שכדאי לדעת</h4>
     <ul>
       <li><b>חייבים לפתוח מהקישור באינטרנט</b> – לא מקובץ שהורד למחשב. בקובץ מקומי גוגל לא מרשה להתחבר, ובמקום הכפתור תופיע הודעה שמסבירה את זה.</li>
       <li><b>מתחברים פעם אחת בכל מכשיר.</b> אחרי זה לא צריך להתחבר שוב בכל רענון – החיבור נשמר. אם עבר הרבה זמן, יופיע כפתור <b>התחבר מחדש</b>.</li>
-      <li><b>תמונת תעודה שצולמה במכשיר אחר</b> יורדת מ‑Drive כשנכנסים לשורה שלה. אם צולמה ממש עכשיו, ייתכן שתראו רגע קצר סימן 🖼️? עד שהיא מגיעה – זה מסתדר לבד.</li>
+      <li><b>תמונת תעודה שצולמה במכשיר אחר</b> יורדת מ‑Drive כשנכנסים לשורה שלה. אם צולמה ממש עכשיו, ייתכן שתראו סימן ⏳ עד שהיא מגיעה – זה מסתדר לבד ברגע שהמכשיר שצילם אותה מחובר לאינטרנט.</li>
+      <li><b>תמונת תעודה שנמחקה</b> עוברת בתיקייה ב‑Drive לתיקיית <b>trash</b> ל‑30 יום, ורק אחר כך נמחקת – למקרה שעדיין צריך אותה.</li>
+      <li><b>מחליפים חשבון Google</b> בכפתור <b>החלף חשבון</b>. אם בטעות מתחברים לחשבון אחר מזה שהיה, האפליקציה שואלת לפני שהיא ממשיכה.</li>
       <li><b>בלי אינטרנט הכול ממשיך לעבוד</b> כרגיל מהמכשיר, והשינויים נשלחים ל‑Drive כשהחיבור חוזר.</li>
       <li><b>האפליקציה רואה רק את מה שהיא יצרה</b> ב‑Drive שלך – שום קובץ אחר שלך לא נגיש לה.</li>
     </ul>
