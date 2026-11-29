@@ -205,8 +205,16 @@ test('the PC and the Android app share their data through Drive', async () => {
   await phone.exposeFunction('__driveShared', share);
   await stubDrive(phone, null);
   phone.on('dialog', (d) => d.accept());
-  // the phone starts from nothing (the app re-saves on unload, so clear it before it loads)
-  await phone.addInitScript((k) => { if (!sessionStorage.getItem('__wiped')) { sessionStorage.setItem('__wiped', '1'); localStorage.removeItem(k); } }, STORAGE_KEY);
+  // the phone starts from nothing, like a new phone: its data, its sync record and
+  // its Drive queue, all wiped before the app loads (the app re-saves on unload).
+  // Otherwise the trip left open by the earlier tests stays open here, and the
+  // first switch to Drive merges it in beside the PC's.
+  await phone.addInitScript(() => {
+    if (sessionStorage.getItem('__wiped')) return;
+    sessionStorage.setItem('__wiped', '1');
+    localStorage.clear();
+    indexedDB.deleteDatabase('gem-sync');
+  });
   await phone.reload();
   console.log('phone fake Drive:', await phone.evaluate(() => ({ shared: typeof window.__driveShared, fake: !!window.__drive, url: location.href })));
   await phone.evaluate(() => connectDrive());
