@@ -12,7 +12,13 @@ let server, origin;
 test.beforeAll(async () => { ({ server, origin } = await startServer()); });
 test.afterAll(() => server && server.close());
 
+// With Drive not connected the app asks on every start (and reminds every 2
+// minutes); these flows tap "later" whenever that window is in the way.
+const laterForDrive = (page) => page.addLocatorHandler(page.locator('#driveAsk'), async () => {
+  await page.locator('#driveAskLater').tap();
+});
 const open = async (page) => {
+  if (!page.__later) { page.__later = true; await laterForDrive(page); }
   await page.goto(`${origin}/gemstone-tracker.html`);
   await expect(page.locator('tbody tr').first()).toBeVisible();
 };
@@ -133,7 +139,7 @@ test("backup, restore and Excel import go through the phone's file picker", asyn
   const dl = page.waitForEvent('download');
   await page.getByRole('button', { name: '💾 גיבוי הכל' }).tap();
   const file = await dl;
-  expect(file.suggestedFilename()).toMatch(/^gemstones_backup_\d{4}-\d{2}-\d{2}\.json$/);
+  expect(file.suggestedFilename()).toMatch(/^gemstones_backup_\d{4}-\d{2}-\d{2}_\d{4}\.json$/);
   const backup = JSON.parse(await (await file.createReadStream()).toArray().then((c) => Buffer.concat(c).toString('utf8')));
   expect(backup.trips[0].vendors[0].name).toBe('ספק בדיקה');
 
@@ -143,6 +149,7 @@ test("backup, restore and Excel import go through the phone's file picker", asyn
   let chooser = page.waitForEvent('filechooser');
   await page.locator('label.menu-item', { hasText: 'שחזור גיבוי' }).tap();
   await (await chooser).setFiles({ name: 'b.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)) });
+  await page.locator('#rstReplace').tap();          // a renamed vendor isn't "missing", so: replace everything
   await expect.poll(async () => (await stored(page)).trips[0].vendors[0].name).toBe('ספק בדיקה');
 
   // 📥 an old Excel workbook comes in as a new trip
@@ -195,6 +202,7 @@ test('an earlier version is restored from the phone', async ({ page }) => {
   const box = page.locator('#rstOverlay');
   await expect(box).toContainText('2026-02-03');
   await box.getByRole('button', { name: 'שחזר' }).first().tap();
+  await page.locator('#rstReplace').tap();
   await expect.poll(async () => (await stored(page)).trips[0].name).toBe('גרסה ישנה');
 });
 
@@ -221,6 +229,7 @@ test('the PC and the phone work on the same data through Drive', async ({ browse
     if (local) await seed(page);
     await stubDrive(page, null);
     page.on('dialog', (d) => d.accept());
+    await page.addLocatorHandler(page.locator('#driveAsk'), () => page.locator('#driveAskLater').click());
     await page.goto(`${origin}/gemstone-tracker.html`);
     return { ctx, page };
   };

@@ -28,12 +28,17 @@ combines everyone — like the old `Main` sheet.
   the day the invoice was generated**, frozen from then on — he can still correct it
   by hand, but a reprint months later shows the original date.
 - **Export to Excel** — ⬇️ writes a UTF-8 CSV (opens in Excel, Hebrew intact).
-- **Backup / Restore** — 💾 saves a full backup file of everything; ↺ restores it.
-- **Daily versions.** One snapshot per day, kept in the browser (14 days) *and* as
-  a dated file in Drive under `backups/` (30 days). **↩️ שחזר גרסה קודמת** lists
-  both, so a version saved on the laptop can be restored from the phone. A restore
-  is pushed to Drive, so every device follows it — sync alone only ever holds
-  "now", which is exactly why an accidental deletion needs this.
+- **Backup / Restore** — 💾 saves a full backup file of everything, named with the
+  date *and time* (`gemstones_backup_2026-10-15_0912.json`). ↺ first shows what is
+  in the file (when it was saved, trips, stones per vendor, photos) and then offers
+  **"bring back what's missing"** (the default: only trips, vendors, stones and empty
+  cells, photo links included, that the backup has and the app lacks; nothing newer
+  is touched) or **"replace everything"**. Either way a safety copy is taken first
+  and a **↶ undo** button appears.
+- **Versions.** In the browser: one every 4 hours for the last 2 days, then one per
+  day for 14 days, plus a safety copy before every restore or first merge. In Drive:
+  a dated file per day under `backups/` (30 days). **↩️ שחזר גרסה קודמת** lists
+  both and restores through the same preview.
 
 ## Setup (one time)
 1. Put `gemstone-tracker.html` somewhere easy — e.g. his Desktop.
@@ -70,8 +75,25 @@ syncs by itself, through a single `gemstones.json` in his own Drive.
   by name rather than by path, so rearranging folders in Drive can't break sync.
 - Uses the `drive.file` scope, so the app can only ever see what it created
   itself. Nothing else in his Drive is visible to it.
-- Conflicts resolve last-write-wins, guarded by a timestamp: a device left open
-  on a stale copy will pull the newer data instead of overwriting it.
+- **Drive holds the one real copy; edits merge stone by stone.** Every trip, vendor
+  and stone has an id, and every field remembers when it was last changed (a
+  hybrid-clock stamp, so a device whose clock is off can't keep winning). Syncing
+  merges field by field: edits to different stones or fields on two devices both
+  survive; the same field changed on both keeps the later edit and shows a note.
+  Deletes leave a marker so they reach the other device, but a stone deleted on one
+  device and edited on the other is kept. Duplicate serials or invoice numbers from
+  two devices adding at once are renumbered. Which trip/tab is open stays per device.
+- Each sync reads Drive's version number first, merges if Drive changed, then
+  uploads. If another device wrote between our read and our write, its copy is read
+  back from Drive's revision history and merged in. A damaged file falls back to the
+  last revision that parses. Edits wait on the device until Drive confirms them,
+  even across closing the app; the menu shows "N changes waiting".
+- Older versions of the app left open see a far-future `savedAt` in the file and
+  take Drive's copy instead of pushing theirs; if one writes anyway, its edits are
+  merged and nothing it lacks is treated as deleted.
+- If the app isn't connected: a window on start, a banner that stays, and a notice
+  every 2 minutes. Without internet the notice only starts once changes have waited
+  10 minutes. Removed photos go to a `trash/` folder in Drive for 30 days.
 - Only works when the app is opened from the **web link**, not from a copy
   downloaded to disk — OAuth can't authorize a `file://` page.
 

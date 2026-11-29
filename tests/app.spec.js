@@ -153,6 +153,52 @@ test.describe('Gemstone tracker', () => {
     expect(errors, 'no console/page errors during import').toEqual([]);
   });
 
+  test('a vendor code can be longer than 2 letters, and new rows follow it', async ({ page }) => {
+    const errors = trackErrors(page);
+    await seed(page);
+    await page.goto(APP_URL);
+
+    // too long is still refused (alert), and the old code stays
+    const answers = ['GEMSTONE', 'gems'];
+    const seen = [];
+    page.on('dialog', (d) => {
+      seen.push(d.type());
+      if (d.type() === 'prompt') return d.accept(answers.shift());
+      if (d.type() === 'confirm') return d.accept();   // renumber the existing rows
+      return d.accept();
+    });
+    const codeBtn = page.locator('.vendor-actions button').first();
+    await codeBtn.click();
+    expect(seen).toEqual(['prompt', 'alert']);
+    await expect(page.locator('.vcode-badge').first()).toHaveText('AB');
+
+    await codeBtn.click();
+    await expect(page.locator('.vcode-badge').first()).toHaveText('GEMS');
+    await page.locator('.btn-add').click();
+
+    const serials = () => page.evaluate((key) => {
+      const s = JSON.parse(localStorage.getItem(key));
+      return s.trips[0].vendors[0].rows.map((r) => r.serial);
+    }, STORAGE_KEY);
+    await expect.poll(serials).toEqual(['GEMS-01', 'GEMS-02']);
+    expect(errors, 'no console/page errors').toEqual([]);
+  });
+
+  test('Excel import keeps codes longer than 2 letters', async ({ page }) => {
+    await seed(page);
+    await page.goto(APP_URL);
+    const xlsx = buildXlsx([
+      { name: 'Elul', rows: [['1', 'ELUL-01', '1'], ['2', 'ELUL-02', '2'], ['3', 'GD-01', '1.5']] },
+    ]);
+    page.on('dialog', (d) => d.accept('נסיעה מיובאת'));
+    await page.setInputFiles('input[type=file][accept=".xlsx"]', { name: 'long.xlsx', mimeType: XLSX_MIME, buffer: xlsx });
+    const codes = () => page.evaluate((key) => {
+      const s = JSON.parse(localStorage.getItem(key));
+      return s.trips.find((t) => t.id === s.activeTripId)?.vendors.map((v) => v.code);
+    }, STORAGE_KEY);
+    await expect.poll(codes).toEqual(['ELUL', 'GD']);
+  });
+
   test('already-imported float noise is cleaned up on load', async ({ page }) => {
     await page.addInitScript((key) => {
       const row = (over) => ({ serial: 'AB-01', weight: '', stones: '1', shape: '', cost: '', cert: '', notes: '', ...over });
@@ -300,8 +346,9 @@ test.describe('Gemstone tracker', () => {
       .toEqual(['serial', 'weight', 'stones', 'shape', 'cost', 'totCost', 'cert', 'notes']);
 
     // a new row carries buying fields only
+    // (plus the id sync uses to tell stones apart)
     expect(await page.evaluate(() => Object.keys(blankRow())))
-      .toEqual(['serial', 'weight', 'stones', 'shape', 'cost', 'cert', 'notes']);
+      .toEqual(['id', 'serial', 'weight', 'stones', 'shape', 'cost', 'cert', 'notes']);
 
     // every screen is free of selling words
     for (const view of ['tracker', 'preview', 'history', 'stats', 'guide']) {
@@ -544,8 +591,8 @@ test.describe('Google Drive sync', () => {
     expect(await page.evaluate(() => driveLink)).toContain('drive.google.com');
   });
 
-  test('connecting adopts the Drive copy when it is newer than this device', async ({ page }) => {
-    await seed(page);                                        // local state has no savedAt at all
+  test('a fresh device with nothing typed in it takes the Drive copy as it is', async ({ page }) => {
+    await seed(page);                                        // one empty row: nothing he typed
     await stubDrive(page, remoteFile('2026-08-16T10:00:00.000Z', 'ספק מהטלפון'));
     page.on('dialog', (d) => d.accept());
     await open(page);
@@ -565,11 +612,11 @@ test.describe('Google Drive sync', () => {
     page.on('dialog', (d) => d.accept());
     await open(page);
     await page.evaluate(() => connectDrive());
-    expect(await vendorNames(page)).toEqual(['ספק חדש יותר']);       // local kept
-    expect((await driveBody(page)).state.trips[0].vendors[0].name).toBe('ספק חדש יותר');   // and pushed
+    expect((await vendorNames(page)).sort()).toEqual(['ספק חדש יותר', 'ספק ישן'].sort());       // local kept, Drive's kept
+    expect((await driveBody(page)).state.trips[0].vendors.map((v) => v.name)).toContain('ספק חדש יותר');   // and pushed
   });
 
-  test('a stale tab cannot clobber newer data written by the other device', async ({ page }) => {
+  test('a stale tab cannot clobber what the other device wrote: both edits survive', async ({ page }) => {
     await seed(page);
     await stubDrive(page, null);
     page.on('dialog', (d) => d.accept());
@@ -583,10 +630,10 @@ test.describe('Google Drive sync', () => {
           vendors: [{ id: 'v9', name: 'ספק מהטלפון', code: 'ZZ', rows: [{ serial: 'ZZ-01', weight: '1', stones: '1', shape: '', cost: '', cert: '', notes: '' }] }] }] } });
       Object.values(window.__drive.files).find((f) => f.name === 'gemstones.json').modifiedTime = 'tPhone';
     });
-    // this tab now edits and pushes – it must back off and take the newer copy instead
+    // this tab now edits and pushes – it must merge with the phone's copy, not overwrite it
     await page.evaluate(async () => { state.trips[0].vendors[0].name = 'עריכה מקומית'; save(); await drivePush(); });
-    expect(await vendorNames(page)).toEqual(['ספק מהטלפון']);
-    expect((await driveBody(page)).state.trips[0].vendors[0].name).toBe('ספק מהטלפון');
+    expect((await vendorNames(page)).sort()).toEqual(['עריכה מקומית', 'ספק מהטלפון'].sort());
+    expect((await driveBody(page)).state.trips[0].vendors.map((v) => v.name).sort()).toEqual(['עריכה מקומית', 'ספק מהטלפון'].sort());
   });
 
   test('the data file and photos live in one folder, not loose in My Drive', async ({ page }) => {
@@ -628,6 +675,7 @@ test.describe('Google Drive sync', () => {
     // and it is cached locally, so it works offline from now on
     expect(await page.evaluate(async () => (await certImgGet('cert_abc123.jpg'))?.size || 0)).toBeGreaterThan(0);
     // the thumbnail renders instead of the "missing" placeholder
+    await page.locator('#tabs .tab', { hasText: 'ספק מהמחשב' }).click();
     await expect(page.locator('img.cert-thumb').first()).toBeVisible();
   });
 
@@ -639,6 +687,7 @@ test.describe('Google Drive sync', () => {
     page.on('dialog', (d) => d.accept());
     await open(page);
     await page.evaluate(() => connectDrive());
+    await page.locator('#tabs .tab', { hasText: 'ספק מהמחשב' }).click();
     await expect(page.locator('.cert-missing').first()).toBeVisible();
     // the other device finishes uploading a moment later
     await page.evaluate(() => { window.__drive.files['cert_late01.jpg@'] = { id: 'late1', name: 'cert_late01.jpg', parents: [], modifiedTime: 't9', body: 'PRETEND-JPEG-BYTES' }; });
@@ -809,6 +858,10 @@ test.describe('Google Drive sync', () => {
     const days = await page.evaluate(async () => (await restorableDays()).map((r) => r.day));
     expect(days).toContain('2026-01-02');
     await page.evaluate(() => restoreSnapshot('2026-01-02'));
+    // he sees what is in it first, and picks "replace everything"
+    await expect(page.locator('#rstOverlay')).toContainText('ספק שנמחק');
+    await page.locator('#rstReplace').click();
+    await expect.poll(() => page.evaluate(() => state.trips[0].vendors[0].name)).toBe('ספק שנמחק');
 
     // restored locally...
     expect(await page.evaluate(() => state.trips[0].vendors[0].name)).toBe('ספק שנמחק');
@@ -848,6 +901,36 @@ test.describe('Google Drive sync', () => {
     await page.reload();
     await page.evaluate(() => openRestore());
     await expect(page.locator('#rstOverlay')).not.toContainText('לא הצלחנו לקרוא את הגיבויים');
+  });
+
+  test('restoring a backup file brings back an emptied vendor and sticks, even when Drive looks newer', async ({ page }) => {
+    await seed(page);
+    await stubDrive(page, null);
+    page.on('dialog', (d) => d.accept());
+    await open(page);
+    await page.evaluate(() => connectDrive());
+    // another device (its clock running ahead) wrote a copy where שפירא's stone is empty
+    const emptied = remoteFile('2099-01-01T00:00:00.000Z', 'שפירא');
+    emptied.state.trips[0].vendors[0].rows[0].weight = '';
+    await page.evaluate((body) => {
+      const f = Object.values(window.__drive.files).find((x) => x.name === 'gemstones.json');
+      f.body = body; f.modifiedTime = 'other-device';
+    }, JSON.stringify(emptied));
+    await page.evaluate(() => driveSync());
+    const backup = remoteFile('2026-10-15T07:56:12.895Z', 'שפירא').state;
+    await page.setInputFiles('input[type=file][accept=".json"]',
+      { name: 'gemstones_backup.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)) });
+    // the preview names what will come back, and nothing else is touched
+    await expect(page.locator('#rstOverlay')).toContainText('יחזרו');
+    await page.locator('#rstMerge').click();
+    const shapiraWeight = (s) => s.trips[0].vendors.find((v) => v.name === 'שפירא').rows[0].weight;
+    await expect.poll(async () => shapiraWeight((await driveBody(page)).state)).toBe('1.5');
+    expect((await vendorNames(page)).sort()).toEqual(['ספק בדיקה', 'שפירא'].sort());
+    await page.waitForTimeout(2500);                         // past the debounced push that used to undo it
+    expect(await page.evaluate(() => state.trips[0].vendors.find((v) => v.name === 'שפירא').rows[0].weight)).toBe('1.5');
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => state.trips[0].vendors.find((v) => v.name === 'שפירא').rows[0].weight)).toBe('1.5');
+    // and one tap undoes it
   });
 
   test('a local edit is pushed to Drive automatically', async ({ page }) => {

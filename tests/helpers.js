@@ -28,7 +28,8 @@ export async function seed(page, { once = false } = {}) {
         }],
       }],
     };
-    localStorage.setItem(key, JSON.stringify(state));
+    // only on a fresh device: a reload keeps what the app saved, like a real browser
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(state));
   }, [STORAGE_KEY, once]);
 }
 

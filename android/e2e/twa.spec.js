@@ -18,6 +18,10 @@ const screenText = () => { try { adb('shell uiautomator dump /sdcard/ui.xml'); r
 const downloads = () => adb('shell ls /sdcard/Download/ 2>/dev/null || true');
 
 let browser;
+// With Drive not connected the app asks on start whether to connect; these tests
+// tap "later" whenever that window is in the way (the Drive tests connect on purpose).
+const laterForDrive = (page) => page.addLocatorHandler(page.locator('#driveAsk'),
+  () => page.locator('#driveAskLater').click()).catch(() => {});
 async function connect() {
   if (browser) await browser.close().catch(() => {});
   browser = undefined;
@@ -39,7 +43,7 @@ async function connect() {
   await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' }).catch((e) => console.log('download behavior:', e.message));
   for (let i = 0; i < 30; i++) {
     const page = browser.contexts().flatMap((c) => c.pages()).find((p) => p.url().startsWith(BRANCH_URL));
-    if (page) { page.setDefaultTimeout(30_000); return page; }
+    if (page) { page.setDefaultTimeout(30_000); await laterForDrive(page); return page; }
     await new Promise((r) => setTimeout(r, 1000));
   }
   console.log('no app page. top:', topActivity());
@@ -191,6 +195,7 @@ test('the PC and the Android app share their data through Drive', async () => {
   await pc.exposeFunction('__driveShared', share);
   await stubDrive(pc, null);
   pc.on('dialog', (d) => (d.type() === 'prompt' ? d.accept('ספק מהמחשב') : d.accept()));
+  await laterForDrive(pc);
   await pc.goto(BRANCH_URL);
   await pc.evaluate(() => connectDrive());
   await pc.locator('tbody tr').first().locator('input.num').first().fill('7.5');
