@@ -591,3 +591,47 @@ test.describe('keeping him aware when Drive is not connected', () => {
     await expect(pc.page.locator('#driveNag')).toContainText('ממתינים');
   });
 });
+
+test.describe('importing a vendor from an earlier trip', () => {
+  const importGolran = (d) => d.do(async () => {
+    openImportPreview('t2', 'v3');
+    document.getElementById('impGo').click();
+    await new Promise((r) => { const w = () => (document.getElementById('impOverlay').style.display === 'none' ? r() : setTimeout(w, 20)); w(); });
+  });
+
+  test('both devices import the same vendor at once: one set of stones, not two', async ({ browser }) => {
+    const { drive, pc, phone } = await twoDevices(browser);
+    await importGolran(pc); await importGolran(phone);
+    await pc.sync(); await phone.sync(); await pc.sync();
+    for (const st of [await pc.state(), await phone.state(), drive.data().state]) {
+      const t1 = st.trips.find((t) => t.id === 't1');
+      const g = t1.vendors.filter((v) => v.name === 'גולרן');
+      expect(g.length).toBe(1);
+      expect(g[0].rows.map((r) => [r.serial, r.weight])).toEqual([['RG-01', '3']]);
+      expect(st.trips.find((t) => t.id === 't2').vendors[0].rows.length).toBe(1);   // the source is unchanged
+    }
+  });
+
+  test('a photo taken on the other device is copied from Drive into the new trip\'s folder', async ({ browser }) => {
+    const { drive, pc, phone } = await twoDevices(browser);
+    await pc.do(() => { state.activeTripId = 't2'; save(); render(); });
+    await pc.page.locator('td.col-cert input[type=file]').first()
+      .setInputFiles({ name: 'cert.png', mimeType: 'image/png', buffer: Buffer.from(PNG_B64, 'base64') });
+    await expect.poll(() => Object.values(drive.files).some((f) => /^cert_/.test(f.name))).toBe(true);
+    await pc.sync(); await phone.sync();
+    const orig = Object.values(drive.files).find((f) => /^cert_/.test(f.name));
+    await importGolran(phone);
+    const g = (await phone.state()).trips[0].vendors.find((v) => v.name === 'גולרן');
+    expect(g.rows[0].cert).toMatch(/^cert_i/);
+    await expect.poll(() => !!drive.byName(g.rows[0].cert)).toBe(true);
+    // filed under trips/october 2026/certificates; the original stays where it was
+    const copy = drive.byName(g.rows[0].cert);
+    const certs = drive.files[copy.parents[0]], tripDir = drive.files[certs.parents[0]];
+    expect([certs.name, tripDir.name]).toEqual(['certificates', 'october 2026']);
+    expect(drive.byName(orig.name).parents).toEqual(orig.parents);
+    // and the PC sees it after syncing
+    await phone.sync(); await pc.sync();
+    await pc.do(() => { state.activeTripId = 't1'; state.trips[0].activeId = state.trips[0].vendors.find((v) => v.name === 'גולרן').id; save(); render(); });
+    await expect(pc.page.locator('img.cert-thumb').first()).toBeVisible({ timeout: 15000 });
+  });
+});
