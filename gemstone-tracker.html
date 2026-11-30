@@ -290,6 +290,20 @@
   .rst-list{display:flex; flex-direction:column; gap:8px}
   .rst-item{display:flex; align-items:center; justify-content:space-between; gap:12px; background:var(--soft); border:1px solid var(--line); border-radius:10px; padding:11px 14px}
   .rst-meta{color:var(--muted); font-size:14px}
+  .imp-box{max-width:600px}
+  .imp-search{width:100%; padding:9px 12px; border:1px solid var(--line); border-radius:10px; font-size:15px; margin:0 0 10px}
+  .imp-groups{display:flex; flex-direction:column; gap:12px; max-height:52vh; overflow:auto}
+  .imp-vname{font-weight:700; font-size:17px; color:var(--accent-d); margin-bottom:6px}
+  .imp-here{font-size:13px; font-weight:600; color:#8a6a16; background:#fff7e6; border:1px solid var(--gold); border-radius:8px; padding:1px 7px}
+  .imp-item{display:flex; flex-direction:column; align-items:flex-start; gap:2px; width:100%; text-align:right; background:var(--soft);
+    border:1px solid var(--line); border-radius:10px; padding:10px 14px; margin-bottom:6px; cursor:pointer; font:inherit}
+  .imp-item:hover{border-color:var(--accent)}
+  .imp-trip{font-weight:600}
+  .imp-date{color:var(--muted); font-weight:400; direction:ltr; unicode-bidi:isolate}
+  .imp-rows{max-height:180px}
+  .imp-row{padding:3px 0; border-bottom:1px dashed var(--line); font-size:14px}
+  .imp-box .imp-note{color:var(--ink,#333); margin:0 0 8px}
+  .imp-progress{min-height:18px; text-align:center}
   .rst-warn{background:#fff7e6; border:1px solid var(--gold); color:#8a6a16!important; border-radius:10px;
     padding:9px 12px; font-size:14px!important; line-height:1.5; margin:0 0 14px}
   .menu-toggle{display:inline-flex; align-items:center; background:rgba(255,255,255,.18); color:#fff; border:none;
@@ -1030,6 +1044,12 @@ function renderTabs(){
   add.className='tab-add'; add.textContent='➕ ספק חדש';
   add.title='הוספת לשונית של ספק חדש לנסיעה הנוכחית.';
   add.onclick=addVendor; t.appendChild(add);
+  if(state.trips.length>1){
+    const imp=document.createElement('button');
+    imp.className='tab-add tab-import'; imp.textContent='📥 ספק מנסיעה קודמת';
+    imp.title='הוספת ספק לנסיעה הזו עם כל האבנים, הסריות ותמונות התעודה שלו מנסיעה קודמת שבוחרים. הנסיעה הקודמת לא משתנה.';
+    imp.onclick=openImportVendor; t.appendChild(imp);
+  }
 
   const sum=document.createElement('button');
   sum.className='tab summary'+(trip.activeId==='__summary__'?' active':'');
@@ -1337,6 +1357,236 @@ function deleteVendor(id){
   save(); render();
 }
 
+/* ============================================================
+   IMPORT A VENDOR FROM AN EARLIER TRIP
+   📥 next to "➕ ספק חדש" copies one vendor – every stone, serial, note
+   and certificate photo – from a trip he picks into the open trip.
+
+   What keeps it safe:
+   • The earlier trip is only read. Stones are deep copies with ids of their
+     own, and every certificate photo is copied to a new file filed under the
+     new trip, so editing or deleting here never touches the old trip.
+   • If the vendor is already in this trip, stones he has there stay exactly
+     as they are; the imported ones are added after them. The empty
+     placeholder row a new trip starts with makes way. Stones that were
+     already imported (or look identical) are skipped, so a second tap does
+     not double anything.
+   • A serial already taken here gets the next free number, and the preview
+     says which.
+   • Ids and photo names are derived from (this trip, the source stone), so
+     two devices importing the same vendor at once end up with the same
+     stones after syncing, not twice the stones.
+   • A preview shows everything first; afterwards one tap undoes exactly the
+     import (and nothing he typed elsewhere). A safety copy is kept in
+     ↩️ versions as well.
+   ============================================================ */
+function vendorKey(name){ return String(name||'').trim().replace(/\s+/g,' ').toLowerCase(); }
+/* short stable hash, for ids that come out the same on every device */
+function stableHash(s){
+  let a=0x811c9dc5, b=0x01000193;
+  for(let i=0;i<s.length;i++){ const c=s.charCodeAt(i); a=Math.imul(a^c,16777619)>>>0; b=Math.imul(b+c,2654435761)>>>0; }
+  return (a.toString(36)+b.toString(36)).padStart(12,'0').slice(-12);
+}
+function importStats(v){
+  const rows=(v.rows||[]).filter(hasData);
+  return {stones:rows.length, certs:rows.filter(r=>r.cert).length,
+    carats:rows.reduce((s,r)=>s+num(r.weight),0), cost:rows.reduce((s,r)=>s+rowCost(r),0)};
+}
+/* every vendor that has stones in another trip, grouped by name, newest trip first */
+function importSources(trip){
+  const groups={};
+  state.trips.forEach(t=>{ if(t.id===trip.id) return;
+    (t.vendors||[]).forEach(v=>{ const s=importStats(v); if(!s.stones) return;
+      const k=vendorKey(v.name); const g=groups[k]=groups[k]||{key:k, name:(v.name||'').trim(), items:[]};
+      g.items.push(Object.assign({trip:t, vendor:v}, s)); }); });
+  const list=Object.values(groups);
+  list.forEach(g=>g.items.sort((a,b)=>(b.trip.date||'').localeCompare(a.trip.date||'')));
+  list.sort((a,b)=>(b.items[0].trip.date||'').localeCompare(a.items[0].trip.date||'')||a.name.localeCompare(b.name,'he'));
+  return list;
+}
+function allIds(){ const s=new Set(); state.trips.forEach(t=>{ s.add(t.id); t.vendors.forEach(v=>{ s.add(v.id); v.rows.forEach(r=>s.add(r.id)); }); }); return s; }
+function sameStone(a,b){ return ['weight','stones','shape','cost','notes'].every(k=>String(a[k]||'').trim()===String(b[k]||'').trim()) && !!String(a.weight||'').trim(); }
+function importCertName(srcCert,tripId){ return 'cert_i'+stableHash(srcCert+'|'+tripId)+'.jpg'; }
+
+/* what importing would do – worked out fresh from `state` every time */
+function importPlan(srcTripId,srcVendorId,trip){
+  const st=state.trips.find(t=>t.id===srcTripId), sv=st&&st.vendors.find(v=>v.id===srcVendorId);
+  if(!st||!sv||!trip||st.id===trip.id) return null;
+  const vid='vi'+stableHash(trip.id+'|'+sv.id);
+  let target=trip.vendors.find(v=>v.id===vid)||trip.vendors.find(v=>vendorKey(v.name)===vendorKey(sv.name))||null;
+  const ids=allIds();
+  const targetId=target?target.id:(ids.has(vid)?rid('v'):vid);
+  const keep=target?target.rows.filter(hasData):[];
+  const placeholders=target?target.rows.filter(r=>!hasData(r)):[];
+  const code=(target&&vendorCode(target))||vendorCode(sv);
+  const re=code?new RegExp('^'+code+'-0*(\\d+)$','i'):null;
+  const taken=new Set(keep.map(r=>(r.serial||'').trim().toUpperCase()).filter(Boolean));
+  let next=1; const bump=s=>{ const m=re&&String(s||'').trim().match(re); if(m) next=Math.max(next,parseInt(m[1],10)+1); };
+  keep.forEach(r=>bump(r.serial)); sv.rows.filter(hasData).forEach(r=>bump(r.serial));
+  const add=[], renumbered=[]; let dups=0;
+  for(const r of sv.rows){
+    if(!hasData(r)) continue;
+    const id='ri'+stableHash(targetId+'|'+r.id);
+    if(keep.some(k=>k.id===id||k.importedFrom===r.id||sameStone(k,r))){ dups++; continue; }
+    let serial=(r.serial||'').trim();
+    if(!serial&&code) serial=makeSerial(code,next++);
+    else if(serial&&taken.has(serial.toUpperCase())&&code){ const was=serial; serial=makeSerial(code,next++); renumbered.push({from:was,to:serial}); }
+    if(serial) taken.add(serial.toUpperCase());
+    add.push({src:r, id:ids.has(id)&&!(target&&target.rows.some(x=>x.id===id))?rid('r'):id, serial});
+  }
+  const other=code&&trip.vendors.find(v=>v!==target&&vendorCode(v)===code);
+  return {srcTrip:st, srcVendor:sv, trip, target, targetId, keep, placeholders, add, dups, renumbered, code,
+    certs:add.filter(a=>a.src.cert).length, codeClash:other?other.name:''};
+}
+
+function closeImport(){ const ov=$('impOverlay'); if(ov) ov.style.display='none'; }
+function impOverlay(html){
+  let ov=$('impOverlay'); if(!ov){ ov=document.createElement('div'); ov.id='impOverlay'; ov.className='rst-overlay'; document.body.appendChild(ov); }
+  ov.innerHTML=html; ov.style.display='flex'; ov.onclick=e=>{ if(e.target===ov&&!ov.dataset.busy) closeImport(); };
+  return ov;
+}
+function tripWhen(t){ return t.date?shipDate(t.date):''; }
+
+/* step 1 – which vendor, from which trip */
+function openImportVendor(){
+  flushTyping();
+  const trip=activeTrip(), groups=importSources(trip);
+  let html='<div class="rst-box imp-box"><h2>📥 ייבוא ספק מנסיעה קודמת</h2>';
+  if(!groups.length){
+    html+='<p>אין עדיין ספקים עם אבנים בנסיעות אחרות, אז אין ממה לייבא.</p>'
+      +'<div style="text-align:left"><button class="btn btn-sm btn-outline" id="impCancel">סגור</button></div></div>';
+    impOverlay(html); $('impCancel').onclick=closeImport; return;
+  }
+  html+=`<p>בוחרים ספק, ואת הנסיעה שממנה להעתיק אותו. כל האבנים שלו (עם הסריות, ההערות ותמונות התעודה) יועתקו לנסיעה <b>${escapeHtml(trip.name)}</b>. הנסיעה הקודמת לא משתנה.</p>`;
+  if(groups.length>5) html+='<input type="search" id="impSearch" class="imp-search" placeholder="🔍 חיפוש ספק…">';
+  html+='<div class="imp-groups">';
+  groups.forEach(g=>{
+    const here=trip.vendors.find(v=>vendorKey(v.name)===g.key);
+    const code=vendorCode(g.items[0].vendor);
+    html+=`<div class="imp-group" data-key="${escapeHtml(g.key)}"><div class="imp-vname">${escapeHtml(g.name)}${code?` <span class="vcode-badge">${escapeHtml(code)}</span>`:''}`
+      +(here&&here.rows.some(hasData)?' <span class="imp-here">כבר יש לו אבנים בנסיעה הזו</span>':'')+'</div>';
+    g.items.forEach(it=>{
+      html+=`<button class="imp-item" data-trip="${escapeHtml(it.trip.id)}" data-vendor="${escapeHtml(it.vendor.id)}">`
+        +`<span class="imp-trip">${escapeHtml(it.trip.name)}${it.trip.date?` <span class="imp-date">${escapeHtml(tripWhen(it.trip))}</span>`:''}</span>`
+        +`<span class="rst-meta">${it.stones} אבנים · ${fmtNum(it.carats)} קראט · ${it.certs} תעודות · ${escapeHtml(fmtMoney(it.cost))}</span></button>`;
+    });
+    html+='</div>';
+  });
+  html+='</div><div style="text-align:left;margin-top:14px"><button class="btn btn-sm btn-outline" id="impCancel">ביטול</button></div></div>';
+  const ov=impOverlay(html);
+  $('impCancel').onclick=closeImport;
+  ov.querySelectorAll('.imp-item').forEach(b=>b.onclick=()=>openImportPreview(b.dataset.trip,b.dataset.vendor));
+  const s=$('impSearch');
+  if(s) s.oninput=()=>{ const q=vendorKey(s.value); ov.querySelectorAll('.imp-group').forEach(g=>{ g.style.display=!q||g.dataset.key.includes(q)?'':'none'; }); };
+}
+
+/* step 2 – exactly what will happen, before anything does */
+function openImportPreview(srcTripId,srcVendorId){
+  const trip=activeTrip(), p=importPlan(srcTripId,srcVendorId,trip);
+  if(!p){ alert('הספק או הנסיעה כבר לא קיימים.'); openImportVendor(); return; }
+  const n=p.add.length;
+  let html='<div class="rst-box rst-preview imp-box imp-preview"><h2>📥 ייבוא הספק '+escapeHtml(p.srcVendor.name)+'</h2>'
+    +`<p class="imp-route">מ: <b>${escapeHtml(p.srcTrip.name)}</b>${p.srcTrip.date?' ('+escapeHtml(tripWhen(p.srcTrip))+')':''}<br>אל: <b>${escapeHtml(trip.name)}</b>${trip.date?' ('+escapeHtml(tripWhen(trip))+')':''}</p>`;
+  if(n){
+    html+=`<p class="imp-sum">יועתקו <b>${n}</b> אבנים`+(p.certs?` ו‑<b>${p.certs}</b> תמונות תעודה`:'')+'.</p><div class="rst-trips imp-rows">';
+    p.add.forEach(a=>{ const r=a.src;
+      html+=`<div class="imp-row"><b dir="ltr">${escapeHtml(a.serial||'—')}</b> · ${r.weight?fmtNum(num(r.weight))+' ct':''}${r.shape?' · '+escapeHtml(r.shape):''}${r.cost?' · '+escapeHtml(fmtMoney(num(r.cost)))+' לקראט':''}${r.cert?' · 📷':''}${r.notes?' · <span class="rst-meta">'+escapeHtml(r.notes)+'</span>':''}</div>`; });
+    html+='</div>';
+  }
+  const notes=[];
+  if(p.target&&p.keep.length) notes.push(`לספק <b>${escapeHtml(p.target.name)}</b> כבר יש <b>${p.keep.length}</b> אבנים בנסיעה הזו – הן נשארות בדיוק כמו שהן, והאבנים המיובאות יתווספו אחריהן.`);
+  else if(p.target) notes.push(`הספק <b>${escapeHtml(p.target.name)}</b> כבר קיים בנסיעה הזו (ריק) – האבנים ייכנסו אליו.`);
+  else notes.push(`הספק <b>${escapeHtml(p.srcVendor.name)}</b> יתווסף לנסיעה הזו כלשונית חדשה.`);
+  if(p.dups) notes.push(`<b>${p.dups}</b> אבנים כבר נמצאות כאן (יובאו קודם או זהות) – הן לא יועתקו שוב.`);
+  if(p.renumbered.length) notes.push('סריות שכבר תפוסות כאן יקבלו מספר חדש: <span dir="ltr">'+p.renumbered.map(x=>escapeHtml(x.from)+' → '+escapeHtml(x.to)).join(', ')+'</span>');
+  if(p.codeClash) notes.push(`⚠️ גם הספק <b>${escapeHtml(p.codeClash)}</b> בנסיעה הזו משתמש בקוד <b dir="ltr">${escapeHtml(p.code)}</b>. כדאי לשנות לאחד מהם את הקוד אחרי הייבוא.`);
+  html+=notes.map(t=>`<p class="imp-note">${t}</p>`).join('');
+  if(!n) html+='<p class="rst-warn">כל האבנים של הספק הזה מהנסיעה ההיא כבר נמצאות כאן – אין מה לייבא.</p>';
+  html+=`<div class="rst-choice"><button class="btn btn-add" id="impGo" ${n?'':'disabled'}>📥 ייבא ${n} אבנים</button>`
+    +'<div class="rst-meta">שום דבר בנסיעה הקודמת ושום אבן שכבר קיימת כאן לא ישתנו. אחרי הייבוא אפשר לבטל בלחיצה.</div></div>'
+    +'<div class="imp-progress rst-meta" id="impProgress"></div>'
+    +'<div style="display:flex;justify-content:space-between;margin-top:14px"><button class="btn btn-sm btn-outline" id="impBack">→ חזרה לרשימה</button><button class="btn btn-sm btn-outline" id="impCancel">ביטול</button></div></div>';
+  impOverlay(html);
+  $('impCancel').onclick=closeImport; $('impBack').onclick=openImportVendor;
+  $('impGo').onclick=()=>applyImportVendor(srcTripId,srcVendorId,trip.id);
+}
+
+let lastImport=null;
+async function applyImportVendor(srcTripId,srcVendorId,tripId){
+  const ov=$('impOverlay')||impOverlay(''); ov.dataset.busy='1';
+  ov.querySelectorAll('button').forEach(b=>b.disabled=true);
+  const prog=$('impProgress'), say=t=>{ if(prog) prog.textContent=t; };
+  try{
+    flushTyping();
+    const undoKey=await safetyCopy('לפני ייבוא ספק');
+    // 1) copy the certificate photos first: the slow part, and nothing in the data changes yet
+    let p=importPlan(srcTripId,srcVendorId,state.trips.find(t=>t.id===tripId));
+    if(!p){ alert('הספק או הנסיעה כבר לא קיימים.'); return; }
+    const srcCerts=[...new Set(p.add.map(a=>a.src.cert).filter(Boolean))];
+    const certMap={}, blobs={}; let shared=0, i=0;
+    for(const c of srcCerts){
+      say('מעתיק תמונות תעודה… '+(++i)+'/'+srcCerts.length);
+      const name=importCertName(c,tripId);
+      let b=await certImgGet(name).catch(()=>null);                 // copied before (an earlier import)
+      if(!b){ b=await certBlob(c).catch(()=>null); if(b) await certImgPut(name,b).catch(()=>{ b=null; }); }
+      if(b){ certMap[c]=name; blobs[name]=b; } else { certMap[c]=c; shared++; }   // can't reach it now: point at the original
+    }
+    // 2) sync may have changed things while the photos were copied – plan again, then change the data in one go
+    const trip=state.trips.find(t=>t.id===tripId);
+    p=importPlan(srcTripId,srcVendorId,trip);
+    if(!p){ alert('הספק או הנסיעה כבר לא קיימים.'); return; }
+    if(!p.add.length){ closeImport(); alert('כל האבנים כבר נמצאות בנסיעה הזו.'); return; }
+    let v=p.target, created=false;
+    if(!v){ v=Object.assign(clone(p.srcVendor),{id:p.targetId, rows:[]}); trip.vendors.push(v); created=true; }
+    const codeBefore=v.code||'';
+    if(!v.code&&p.code) v.code=p.code;
+    if(v.code){ state.vendorCodes=state.vendorCodes||{}; if(!state.vendorCodes[v.name]) state.vendorCodes[v.name]=v.code; }
+    const removed=p.placeholders.map(r=>clone(r));
+    v.rows=v.rows.filter(hasData);
+    const rowIds=[];
+    p.add.forEach(a=>{
+      const r=Object.assign(clone(a.src),{id:a.id, serial:a.serial, importedFrom:a.src.id});
+      if(r.cert) r.cert=certMap[r.cert]||r.cert;
+      v.rows.push(r); rowIds.push(r.id);
+    });
+    trip.activeId=v.id;
+    if(state.activeTripId!==trip.id) state.activeTripId=trip.id;
+    save(); render(); showView('tracker');
+    closeImport();
+    // 3) send the copied photos to Drive, into this trip's folder (queued until they get there)
+    const newCerts=Object.keys(blobs);
+    for(const name of newCerts){ await certQueueAdd(name);
+      driveCertUpload(name,blobs[name],trip).then(ok=>{ if(ok) certQueueDel(name); }).catch(()=>{}); }
+    lastImport={tripId:trip.id, vendorId:v.id, created, rowIds, removed, codeBefore, certs:newCerts, undoKey};
+    let msg=`יובאו ${rowIds.length} אבנים של ${v.name} מ"${p.srcTrip.name}" ✓`;
+    if(newCerts.length) msg+=`\n${newCerts.length} תמונות תעודה הועתקו.`;
+    if(shared) msg+=`\n${shared} תמונות לא היו זמינות כרגע במכשיר – הן מקושרות לתמונה המקורית, והנסיעה הקודמת לא תושפע.`;
+    if(p.renumbered.length) msg+=`\n${p.renumbered.length} סריות קיבלו מספר חדש.`;
+    showUndoToast(msg,'↶ בטל ייבוא',undoImportVendor);
+  }finally{ delete ov.dataset.busy; ov.querySelectorAll('button').forEach(b=>b.disabled=false); say(''); }
+}
+/* undo exactly the import: its stones (and the tab, if the import made it) go,
+   the placeholder row comes back; everything else he did meanwhile stays */
+async function undoImportVendor(){
+  const t0=$('undoToast'); if(t0) t0.style.display='none';
+  const u=lastImport; lastImport=null; if(!u) return;
+  flushTyping();
+  const trip=state.trips.find(t=>t.id===u.tripId), v=trip&&trip.vendors.find(x=>x.id===u.vendorId);
+  if(!trip||!v){ alert('לא נמצא מה לבטל.'); return; }
+  const ids=new Set(u.rowIds);
+  v.rows=v.rows.filter(r=>!ids.has(r.id));
+  if(u.created&&!v.rows.some(hasData)&&trip.vendors.length>1){
+    trip.vendors=trip.vendors.filter(x=>x!==v);
+    if(trip.activeId===v.id) trip.activeId=trip.vendors[0].id;
+  }else{
+    if(!v.rows.some(hasData)) v.rows=u.removed.length?u.removed:[blankRow()];
+    if(!u.created&&!u.codeBefore) v.code='';                    // the import gave it its code
+  }
+  save(); render();
+  for(const name of u.certs) if(!certInUse(name)) await deleteCertImage(name).catch(()=>{});
+  alert('הייבוא בוטל ✓');
+}
+
 let dbt=null; function debouncedSave(){ clearTimeout(dbt); dbt=setTimeout(()=>{ dbt=null; save(); },400); }
 
 /* ----- numeric-only columns: accept digits (one dot for decimals) + warn ----- */
@@ -1495,12 +1745,13 @@ async function applyRestore(bk,mode){
   if(driveOn&&!driveNeedsAuth){ try{ await driveSync(); }catch(e){} msg+='\nהשחזור נשלח ל‑Drive ויופיע גם במכשירים האחרים.'; }
   showUndoToast(msg);
 }
-function showUndoToast(msg){
+function showUndoToast(msg,label,onUndo){
   let t=$('undoToast');
   if(!t){ t=document.createElement('div'); t.id='undoToast'; t.className='undo-toast'; document.body.appendChild(t); }
-  t.innerHTML='<span class="ut-msg"></span> <button class="btn btn-sm btn-outline">↶ בטל שחזור</button> <button class="btn btn-sm btn-ghost ut-x">✕</button>';
+  t.innerHTML='<span class="ut-msg"></span> <button class="btn btn-sm btn-outline"></button> <button class="btn btn-sm btn-ghost ut-x">✕</button>';
   t.querySelector('.ut-msg').textContent=msg;
-  t.querySelector('.btn-outline').onclick=undoRestore;
+  t.querySelector('.btn-outline').textContent=label||'↶ בטל שחזור';
+  t.querySelector('.btn-outline').onclick=onUndo||undoRestore;
   t.querySelector('.ut-x').onclick=()=>{ t.style.display='none'; };
   t.style.display='flex';
 }
@@ -3002,6 +3253,14 @@ function buildGuide(){
   ${guideStep(3,'הספקים – הלשוניות',`
     <p>לכל ספק יש לשונית משלו. נסיעה חדשה מתחילה עם ארבעה ספקים קבועים: <b>גדי, פינק, מזרחי, שפירא</b>. לוחצים על שם הספק כדי לראות את הטבלה שלו.</p>
     <p>אפשר להוסיף ספק ב‑<b>➕ ספק חדש</b> (יישאלו שם הספק וקוד), לשנות שם או למחוק. הלשונית הצהובה <b>📊 סיכום כל הספקים</b> מרכזת את כולם יחד.</p>
+    <p><b>📥 ספק מנסיעה קודמת</b> מביא לנסיעה הנוכחית ספק מנסיעה קודמת – עם <b>כל</b> האבנים שלו: סריות, משקלים, מחירים, הערות ו<b>תמונות התעודה</b>.</p>
+    <ul>
+      <li>בוחרים את הספק, ואת הנסיעה שממנה להעתיק (ליד כל נסיעה רואים תאריך, כמה אבנים ותעודות יש בה).</li>
+      <li>לפני שמשהו קורה מופיע <b>סיכום</b> של מה שיועתק. רק לחיצה על <b>📥 ייבא</b> מבצעת.</li>
+      <li>הנסיעה הקודמת <b>לא משתנה</b> – גם אם מתקנים או מוחקים משהו בנסיעה החדשה. כל תמונת תעודה מועתקת לתיקייה של הנסיעה החדשה.</li>
+      <li>אם הספק כבר קיים בנסיעה, האבנים שכבר יש לו <b>נשארות כמו שהן</b> והמיובאות מתווספות אחריהן. אבן שכבר יובאה לא תיובא פעמיים, וסריה תפוסה מקבלת מספר חדש.</li>
+      <li>טעית? מיד אחרי הייבוא מופיע <b>↶ בטל ייבוא</b>, שמוריד רק את מה שיובא.</li>
+    </ul>
   `,'tabs')}
 
   ${guideStep(4,'קוד ספק וסריות אוטומטיות',`

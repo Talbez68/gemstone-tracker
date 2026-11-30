@@ -15,6 +15,15 @@ combines everyone — like the old `Main` sheet.
 - **Trips / business travels.** Each trip is its own saved workbook. Create a new
   trip, duplicate a past one, switch between them, and reopen old trips anytime.
 - **Vendors.** Add / rename / delete vendors per trip (replaces copying Excel tabs).
+- **Bring a vendor over from an earlier trip.** 📥 (next to ➕ ספק חדש) lists every
+  vendor that has stones in another trip, with each trip's date, stone and certificate
+  count. Pick one and a preview shows exactly what will be copied: every stone with its
+  serial, notes and certificate photo. The earlier trip is never touched: stones are
+  copied with ids of their own, and each photo is copied to a new file filed under the
+  new trip. If the vendor is already in this trip, what is there stays as it is and the
+  imported stones go after it; stones already imported are skipped, and a serial already
+  taken gets the next free number. Two devices importing the same vendor at once end up
+  with one set of stones after syncing. **↶ בטל ייבוא** removes exactly what was imported.
 - **Auto-save** to the browser, always on — nothing to remember.
 - **Print / PDF** — the 🖨️ button gives a clean printout (or "Save as PDF").
 - **משלוח — a shipping invoice per trip.** 📦 prints the company's invoice form,
