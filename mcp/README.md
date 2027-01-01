@@ -51,6 +51,17 @@ Google שהאפליקציה מסתנכרנת איתו. מעכשיו אפשר פ�
 
 ---
 
+## It's online
+
+**Connector URL:** `https://gemstone-tracker-mcp.talbez68.workers.dev/mcp`
+
+The Worker `gemstone-tracker-mcp` and its KV namespace are deployed in the
+Cloudflare account, with `COOKIE_ENCRYPTION_KEY` set. Sign-in works once
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are added (step 1 below, then in
+Cloudflare: Workers & Pages → gemstone-tracker-mcp → Settings → Variables and
+Secrets → Add, type *Secret*). The redirect URI for the Google client is
+`https://gemstone-tracker-mcp.talbez68.workers.dev/callback`.
+
 ## For the family admin: put it online (once, about 15 minutes)
 
 You need a free Cloudflare account and access to the Google Cloud project that
