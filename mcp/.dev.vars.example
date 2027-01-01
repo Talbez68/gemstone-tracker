@@ -1,0 +1,3 @@
+GOOGLE_CLIENT_ID=<Web OAuth client id, in the same Google Cloud project as the app>
+GOOGLE_CLIENT_SECRET=<its client secret>
+COOKIE_ENCRYPTION_KEY=<any long random string, e.g. openssl rand -hex 32>

@@ -9,3 +9,7 @@ playwright-report/
 test-results/
 blob-report/
 android/e2e/out/
+
+# MCP server secrets and local state
+mcp/.dev.vars
+mcp/.wrangler/

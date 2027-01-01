@@ -118,8 +118,16 @@ the phone, install `gemstone-tracker.apk` from the
 [android-latest release](https://github.com/Talbez68/gemstone-tracker/releases/tag/android-latest),
 then sign in to Drive with the same Google account as the PC.
 
+## 🤖 Ask an AI assistant (Claude)
+[`mcp/`](mcp/README.md) is an MCP server that lets Claude read and update the same
+data by chat ("how much did I spend with שפירא this trip?", "add a 1.2 ct oval
+from מזרחי at $4,000 a carat"). It signs in with his Google account and edits
+the same `gemstones.json` in Drive, merging stone by stone like a third device.
+Setup for him and the one-time deploy are in [`mcp/README.md`](mcp/README.md).
+
 ## Files
 - `gemstone-tracker.html` — the entire app (open this).
 - `android/` — the Android app wrapper and how to build/install it.
+- `mcp/` — the MCP server for AI assistants.
 - `original_template.xlsx` — his original Excel, kept locally for reference only
   (git-ignored; not committed).
