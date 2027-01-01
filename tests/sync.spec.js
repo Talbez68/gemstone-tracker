@@ -9,6 +9,9 @@ import { test, expect } from '@playwright/test';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { FakeDrive, fetchFor } from './fake-drive.js';
+import * as G from '../mcp/src/gemstones.ts';
+import { registerTools } from '../mcp/src/tools.ts';
 
 const STORAGE_KEY = 'gemstone-tracker-v2';
 const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP8z8Dwn4EIwDiqEAB1zwv1V0j5ZgAAAABJRU5ErkJggg==';
@@ -27,88 +30,6 @@ test.beforeAll(async () => {
   origin = `http://localhost:${server.address().port}`;
 });
 test.afterAll(() => server && server.close());
-
-/* ---------------- the fake Google Drive ---------------- */
-class FakeDrive {
-  constructor() { this.files = {}; this.n = 1; this.clock = Date.parse('2026-11-01T00:00:00Z'); this.gates = []; this.log = []; }
-  id(p) { return p + this.n++; }
-  stamp() { this.clock += 1000; return new Date(this.clock).toISOString(); }
-  add(f) {
-    const id = f.id || this.id('f');
-    const t = this.stamp();
-    this.files[id] = { parents: [], appProperties: {}, ...f, id, version: 1, modifiedTime: t,
-      revisions: f.body != null ? [{ id: 'r' + this.n++, modifiedTime: t, body: f.body }] : [] };
-    return this.files[id];
-  }
-  write(f, body) {
-    f.body = body; f.version++; f.modifiedTime = this.stamp();
-    f.revisions.push({ id: 'r' + this.n++, modifiedTime: f.modifiedTime, body });
-  }
-  byName(name) { return Object.values(this.files).find((f) => f.name === name); }
-  data() { return JSON.parse(this.byName('gemstones.json').body); }
-  meta(f) { return { id: f.id, name: f.name, version: String(f.version), modifiedTime: f.modifiedTime, trashed: !!f.trashed,
-    parents: f.parents, appProperties: f.appProperties, webViewLink: 'https://drive.google.com/file/d/' + f.id + '/view' }; }
-  /* hold the next matching request until release() */
-  gate(match) { let release; const p = new Promise((r) => { release = r; }); const g = { match, p, release, hit: null }; g.hit = new Promise((r) => { g.onHit = r; }); this.gates.push(g); return g; }
-  async handle(route, device) {
-    const req = route.request(), url = new URL(req.url()), method = req.method(), p = url.pathname;
-    const json = (o, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(o) });
-    if (device.offline) return route.abort('internetdisconnected');
-    this.log.push(device.name + ' ' + method + ' ' + p + url.search);
-    for (const g of this.gates) if (!g.used && g.match(device, method, p, url)) { g.used = true; g.onHit(); await g.p; }
-    if (p === '/drive/v3/about') return json({ user: { emailAddress: device.account || 'dad@example.com' } });
-    if (p === '/drive/v3/files' && method === 'GET') {
-      const q = url.searchParams.get('q') || '';
-      const name = (q.match(/name='((?:[^'\\]|\\.)*)'/) || [])[1];
-      const parent = (q.match(/'([^']+)' in parents/) || [])[1];
-      const folder = q.includes("mimeType='application/vnd.google-apps.folder'");
-      const hits = Object.values(this.files).filter((f) => !f.trashed
-        && (name == null || f.name === name.replace(/\\(.)/g, '$1'))
-        && (!parent || f.parents.includes(parent))
-        && (!folder || f.mimeType === 'application/vnd.google-apps.folder'));
-      return json({ files: hits.map((f) => this.meta(f)) });
-    }
-    if (p === '/drive/v3/files' && method === 'POST') {
-      const m = JSON.parse(req.postData() || '{}');
-      return json(this.meta(this.add({ name: m.name, mimeType: m.mimeType, parents: m.parents || [] })));
-    }
-    if (p === '/upload/drive/v3/files' && method === 'POST') {
-      const buf = req.postDataBuffer().toString('latin1');
-      const boundary = (req.headers()['content-type'].match(/boundary=(.+)$/) || [])[1];
-      const parts = buf.split('--' + boundary).slice(1, -1).map((s) => s.slice(s.indexOf('\r\n\r\n') + 4, -2));
-      const m = JSON.parse(Buffer.from(parts[0], 'latin1').toString('utf8'));
-      const body = m.mimeType === 'application/json' || /\.json$/.test(m.name) ? Buffer.from(parts[1], 'latin1').toString('utf8') : parts[1];
-      return json(this.meta(this.add({ name: m.name, mimeType: m.mimeType, parents: m.parents || [], body })));
-    }
-    let mm = p.match(/^\/upload\/drive\/v3\/files\/([^/]+)$/);
-    if (mm && method === 'PATCH') {
-      const f = this.files[mm[1]]; if (!f) return json({ error: 'nf' }, 404);
-      this.write(f, req.postDataBuffer().toString('utf8'));
-      return json(this.meta(f));
-    }
-    mm = p.match(/^\/drive\/v3\/files\/([^/]+)\/revisions$/);
-    if (mm) { const f = this.files[mm[1]]; return json({ revisions: f.revisions.map((r) => ({ id: r.id, modifiedTime: r.modifiedTime })) }); }
-    mm = p.match(/^\/drive\/v3\/files\/([^/]+)\/revisions\/([^/]+)$/);
-    if (mm) { const r = this.files[mm[1]].revisions.find((x) => x.id === mm[2]); return route.fulfill({ status: 200, body: r.body }); }
-    mm = p.match(/^\/drive\/v3\/files\/([^/]+)$/);
-    if (mm) {
-      const f = this.files[mm[1]];
-      if (!f) return json({ error: 'not found' }, 404);
-      if (method === 'DELETE') { delete this.files[mm[1]]; return json({}); }
-      if (method === 'PATCH') {
-        const add = url.searchParams.get('addParents'), rem = url.searchParams.get('removeParents');
-        if (add) f.parents = f.parents.filter((x) => !(rem || '').split(',').includes(x)).concat(add);
-        const m = JSON.parse(req.postData() || '{}'); if (m.appProperties) Object.assign(f.appProperties, m.appProperties);
-        return json(this.meta(f));
-      }
-      if (url.searchParams.get('alt') === 'media') {
-        return route.fulfill({ status: 200, body: typeof f.body === 'string' && /\.json$/.test(f.name) ? f.body : Buffer.from(f.body || '', 'latin1') });
-      }
-      return json(this.meta(f));
-    }
-    return json({});
-  }
-}
 
 /* ---------------- devices ---------------- */
 function trip(id, name, vendors) { return { id, name, date: '2026-10-14', activeId: vendors[0].id, vendors }; }
@@ -633,5 +554,112 @@ test.describe('importing a vendor from an earlier trip', () => {
     await phone.sync(); await pc.sync();
     await pc.do(() => { state.activeTripId = 't1'; state.trips[0].activeId = state.trips[0].vendors.find((v) => v.name === 'גולרן').id; save(); render(); });
     await expect(pc.page.locator('img.cert-thumb').first()).toBeVisible({ timeout: 15000 });
+  });
+});
+
+/* The MCP server (mcp/) lets an AI assistant read and edit the same data. To
+   the app it is just a third device writing to the same gemstones.json. */
+test.describe('the assistant (MCP server) as a third device', () => {
+  const mcp = (drive) => new G.Drive('tok', fetchFor(drive, 'mcp'));
+  /* the tools exactly as an assistant calls them */
+  function tools(drive) {
+    const t = {};
+    registerTools({ registerTool: (name, _cfg, cb) => { t[name] = async (args = {}) => {
+      const r = await cb(args); const text = r.content[0].text;
+      if (r.isError) throw new Error(text); return JSON.parse(text);
+    }; } }, async () => mcp(drive));
+    return t;
+  }
+
+  test('reads trips, vendors and stones with their totals', async ({ browser }) => {
+    const { drive } = await twoDevices(browser);
+    const t = tools(drive);
+    const trips = await t.list_trips();
+    expect(trips.map((x) => x.name).sort()).toEqual(['october 2026', 'אוגוסט 2026'].sort());
+    const oct = trips.find((x) => x.name === 'october 2026');
+    expect([oct.stones, oct.total_weight_ct, oct.total_cost]).toEqual([3, 4.02, 0.92 * 6000 + 1.1 * 5000 + 200]);
+    const trip = await t.get_trip({ trip: 'october', vendor: 'MS' });
+    expect(trip.vendors.map((v) => v.name)).toEqual(['שפירא']);
+    expect(trip.vendors[0].stones.map((s) => [s.serial, s.total_cost])).toEqual([['MS-01', 5520], ['MS-02', 5500]]);
+    expect((await t.search_stones({ min_weight: 1.5 })).stones.map((s) => s.serial).sort()).toEqual(['RG-01', 'RM-01']);
+    expect((await t.get_stone({ serial: 'ms-02' })).vendor).toBe('שפירא');
+    await expect(t.get_trip({ trip: 'nowhere' })).rejects.toThrow(/No trip matches/);
+  });
+
+  test('a stone added by the assistant shows up on both devices, with the next serial', async ({ browser }) => {
+    const { drive, pc, phone } = await twoDevices(browser);
+    const t = tools(drive);
+    const added = await t.add_stone({ trip: 'october 2026', vendor: 'שפירא', weight: 1.5, stones: 2, shape: 'oval', cost: 4000, notes: 'from the assistant' });
+    expect(added.stone).toMatchObject({ serial: 'MS-03', weight_ct: '1.5', shape: 'Oval', total_cost: 6000 });
+    await pc.sync(); await phone.sync();
+    for (const d of [pc, phone]) {
+      expect(rowOf(await d.state(), 'שפירא', 'MS-03')).toMatchObject({ weight: '1.5', stones: '2', shape: 'Oval', cost: '4000', notes: 'from the assistant' });
+      expect(vendorOf(await d.state(), 'שפירא').rows.map((r) => r.serial)).toEqual(['MS-01', 'MS-02', 'MS-03']);
+    }
+    // and the app still writes a file the assistant reads back the same way
+    await pc.do(() => { state.trips[0].vendors[0].rows[2].notes = 'seen on the PC'; save(); });
+    await pc.sync();
+    expect((await t.get_stone({ serial: 'MS-03' })).notes).toBe('seen on the PC');
+  });
+
+  test('the assistant edits one field while the PC edits another of the same stone: both stay', async ({ browser }) => {
+    const { drive, pc, phone } = await twoDevices(browser);
+    await pc.do(() => { state.trips[0].vendors[0].rows[0].weight = '0.95'; save(); });       // not synced yet
+    const r = await tools(drive).update_stone({ serial: 'MS-01', cost: 6100 });
+    expect([r.before.cost_per_ct, r.after.cost_per_ct, r.changed_fields]).toEqual(['6000', '6100', 1]);
+    await pc.sync(); await phone.sync();
+    for (const d of [pc, phone]) expect(rowOf(await d.state(), 'שפירא', 'MS-01')).toMatchObject({ weight: '0.95', cost: '6100' });
+    expect(rowOf(drive.data().state, 'שפירא', 'MS-01')).toMatchObject({ weight: '0.95', cost: '6100' });
+  });
+
+  test('a device writing while the assistant saves: its copy is read back from Drive history, nothing lost', async ({ browser }) => {
+    const { drive, pc } = await twoDevices(browser);
+    // hold the assistant's upload until the PC has written its own edit
+    const g = drive.gate((dev, method, p) => dev.name === 'mcp' && method === 'PATCH' && p.startsWith('/upload/'));
+    const saving = tools(drive).update_stone({ serial: 'MS-02', notes: 'GIA from the assistant' });
+    await g.hit;
+    await pc.do(() => { state.trips[0].vendors[1].rows[0].weight = '2.5'; save(); });
+    await pc.sync();
+    g.release();
+    await saving;
+    const st = drive.data().state;
+    expect(rowOf(st, 'שפירא', 'MS-02').notes).toBe('GIA from the assistant');
+    expect(rowOf(st, 'מזרחי', 'RM-01').weight).toBe('2.5');
+    expect(drive.log.some((l) => /^mcp GET .*revisions/.test(l))).toBe(true);    // it really took the recovery path
+    await pc.sync();
+    expect(rowOf(await pc.state(), 'שפירא', 'MS-02').notes).toBe('GIA from the assistant');
+    expect(rowOf(await pc.state(), 'מזרחי', 'RM-01').weight).toBe('2.5');
+  });
+
+  test('a new vendor and a delete from the assistant reach the app', async ({ browser }) => {
+    const { drive, pc } = await twoDevices(browser);
+    const t = tools(drive);
+    await t.add_vendor({ trip: 'october 2026', name: 'ניר', code: 'nbd' });
+    await t.add_stone({ trip: 'october 2026', vendor: 'NBD', weight: '0.5', cost: '900' });
+    await t.delete_stone({ serial: 'MS-02' });
+    await pc.sync();
+    const st = await pc.state();
+    expect(vendorOf(st, 'ניר')).toMatchObject({ code: 'NBD' });
+    expect(vendorOf(st, 'ניר').rows.map((r) => [r.serial, r.weight])).toEqual([['NBD-01', '0.5']]);   // filled the empty first line
+    expect(st.vendorCodes['ניר']).toBe('NBD');
+    expect(rowOf(st, 'שפירא', 'MS-02')).toBeUndefined();
+    await pc.page.reload(); await pc.page.waitForFunction(() => typeof driveSync === 'function');
+    await pc.sync();
+    expect(rowOf(await pc.state(), 'שפירא', 'MS-02')).toBeUndefined();   // the delete does not come back
+  });
+
+  test('mistakes come back as plain messages, and nothing is written', async ({ browser }) => {
+    const { drive } = await twoDevices(browser);
+    const t = tools(drive);
+    const before = drive.byName('gemstones.json').version;
+    await expect(t.add_stone({ trip: 'october 2026', vendor: 'nobody', weight: 1 })).rejects.toThrow(/No vendor "nobody"/);
+    await expect(t.add_stone({ trip: 'october 2026', vendor: 'MS', shape: 'triangle' })).rejects.toThrow(/Unknown shape/);
+    await expect(t.update_stone({ serial: 'MS-01', weight: -1 })).rejects.toThrow(/positive number/);
+    await expect(t.update_stone({ serial: 'MS-01', new_serial: 'MS-02' })).rejects.toThrow(/already has a stone MS-02/);
+    expect(drive.byName('gemstones.json').version).toBe(before);
+  });
+
+  test('no gemstones.json yet: the assistant says how to connect the app first', async () => {
+    await expect(tools(new FakeDrive()).list_trips()).rejects.toThrow(/connect it to Google Drive/);
   });
 });

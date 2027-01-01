@@ -27,6 +27,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # the MCP server's code is exercised by the sync tests, so it needs its packages too
+      - name: Install MCP server dependencies
+        run: npm ci --prefix mcp
+
+      - name: Type-check the MCP server
+        run: npm run type-check --prefix mcp
+
       - name: Install Chromium for Playwright
         run: npx playwright install --with-deps chromium
 
