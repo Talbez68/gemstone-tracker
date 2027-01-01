@@ -1,7 +1,5 @@
 /* The tools an assistant (Claude, Muse...) gets. Each one reads or changes the
    same gemstones.json the app syncs through, via gemstones.ts. */
-import type { McpServer } from '@modelcontextprotocol/server';
-import { z } from 'zod';
 import {
   addStone, addVendor, change, deleteStone, Drive, findStone, findTrip, load, SHAPES, stoneView,
   tripTotals, updateStone, UserError, vendorCode, vendorTotals, type State,
@@ -24,21 +22,55 @@ async function run(fn: () => Promise<unknown>) {
 }
 const newId = (p: string) => p + Math.random().toString(36).slice(2, 9);
 
-const tripArg = z.string().optional().describe('Trip name (or part of it), date YYYY-MM-DD, or id. Leave out for the most recent trip.');
-const stoneTripArg = z.string().optional().describe('Trip name, date or id. Only needed if the same serial is in more than one trip.');
+/* JSON Schema, written out (the MCP tool format) */
+type Schema = Record<string, any>;
+const str = (description?: string): Schema => ({ type: 'string', ...(description ? { description } : {}) });
+const numOrStr = (description: string): Schema => ({ type: ['number', 'string'], description });
+const num = (description?: string): Schema => ({ type: 'number', ...(description ? { description } : {}) });
+const obj = (properties: Record<string, Schema>, required: string[] = []): Schema =>
+  ({ type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false });
+
+const tripArg = str('Trip name (or part of it), date YYYY-MM-DD, or id. Leave out for the most recent trip.');
+const stoneTripArg = str('Trip name, date or id. Only needed if the same serial is in more than one trip.');
 const stoneFields = {
-  weight: z.union([z.number(), z.string()]).optional().describe('Weight in carats, e.g. 1.25'),
-  stones: z.union([z.number(), z.string()]).optional().describe('How many stones in this lot (whole number)'),
-  shape: z.string().optional().describe('One of: ' + SHAPES.join(', ')),
-  cost: z.union([z.number(), z.string()]).optional().describe('Cost per carat in USD'),
-  notes: z.string().optional().describe('Free-text notes'),
+  weight: numOrStr('Weight in carats, e.g. 1.25'),
+  stones: numOrStr('How many stones in this lot (whole number)'),
+  shape: str('One of: ' + SHAPES.join(', ')),
+  cost: numOrStr('Cost per carat in USD'),
+  notes: str('Free-text notes'),
 };
 
-export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
+export type Tool = {
+  name: string; title: string; description: string; inputSchema: Schema;
+  annotations?: Record<string, boolean>;
+  call: (args: any) => Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }>;
+};
+
+/* the arguments an assistant sends, checked against the tool's schema */
+export function checkArgs(schema: Schema, args: any) {
+  if (args == null) args = {};
+  if (typeof args !== 'object' || Array.isArray(args)) throw new UserError('Arguments must be an object.');
+  for (const k of schema.required || []) if (args[k] === undefined || args[k] === null || args[k] === '') throw new UserError(`Missing "${k}".`);
+  for (const [k, v] of Object.entries(args)) {
+    const p = schema.properties[k];
+    if (!p) throw new UserError(`Unknown argument "${k}". Arguments: ${Object.keys(schema.properties).join(', ') || 'none'}.`);
+    if (v === undefined || v === null) continue;
+    const types = ([] as string[]).concat(p.type);
+    if (!types.includes(typeof v)) throw new UserError(`"${k}" must be ${types.join(' or ')}.`);
+  }
+  return args;
+}
+
+export function tools(drive: () => Promise<Drive>): Tool[] {
+  const list: Tool[] = [];
+  const server = { registerTool(name: string, cfg: Omit<Tool, 'name' | 'call'>, cb: (a: any) => Promise<any>) {
+    list.push({ name, ...cfg, call: (args: any) => { try { args = checkArgs(cfg.inputSchema, args); } catch (e: any) { return run(async () => { throw e; }); } return cb(args); } });
+  } };
+
   server.registerTool('list_trips', {
     title: 'List trips',
     description: 'All business trips, newest first, with how many vendors and stones each has and its total carats and cost.',
-    inputSchema: z.object({}),
+    inputSchema: obj({}),
     annotations: { readOnlyHint: true },
   }, async () => run(async () => {
     const { state } = await load(await drive());
@@ -49,7 +81,7 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('get_trip', {
     title: 'Show a trip',
     description: 'One trip in full: every vendor with its code, totals, and stones (serial, weight, count, shape, cost per carat, total cost, notes). Optionally only one vendor.',
-    inputSchema: z.object({ trip: tripArg, vendor: z.string().optional().describe('Only this vendor (name or code)') }),
+    inputSchema: obj({ trip: tripArg, vendor: str('Only this vendor (name or code)') }),
     annotations: { readOnlyHint: true },
   }, async ({ trip, vendor }) => run(async () => {
     const { state } = await load(await drive());
@@ -64,13 +96,13 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('search_stones', {
     title: 'Search stones',
     description: 'Find stones across all trips (or one trip) by serial, shape, vendor, words in the notes, and weight or cost-per-carat ranges. Returns up to 200 matches.',
-    inputSchema: z.object({
-      text: z.string().optional().describe('Matches serial, notes, vendor name or shape'),
-      trip: z.string().optional().describe('Only this trip (name, date or id)'),
-      vendor: z.string().optional().describe('Only this vendor (name or code)'),
-      shape: z.string().optional(),
-      min_weight: z.number().optional(), max_weight: z.number().optional(),
-      min_cost: z.number().optional().describe('Minimum cost per carat'), max_cost: z.number().optional(),
+    inputSchema: obj({
+      text: str('Matches serial, notes, vendor name or shape'),
+      trip: str('Only this trip (name, date or id)'),
+      vendor: str('Only this vendor (name or code)'),
+      shape: str(),
+      min_weight: num('Minimum weight in carats'), max_weight: num('Maximum weight in carats'),
+      min_cost: num('Minimum cost per carat'), max_cost: num('Maximum cost per carat'),
     }),
     annotations: { readOnlyHint: true },
   }, async (a) => run(async () => {
@@ -99,7 +131,7 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('get_stone', {
     title: 'Show a stone',
     description: 'One stone by its serial (e.g. MS-03). If the serial is used in more than one trip, give the trip too.',
-    inputSchema: z.object({ serial: z.string(), trip: stoneTripArg }),
+    inputSchema: obj({ serial: str('e.g. MS-03'), trip: stoneTripArg }, ['serial']),
     annotations: { readOnlyHint: true },
   }, async ({ serial, trip }) => run(async () => {
     const { state } = await load(await drive());
@@ -110,8 +142,8 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('add_stone', {
     title: 'Add a stone',
     description: 'Add a stone to a vendor in a trip. The serial is given automatically (vendor code + next number) unless one is passed. Total cost is worked out from weight x cost per carat.',
-    inputSchema: z.object({ trip: tripArg, vendor: z.string().describe('Vendor name or code, e.g. שפירא or MS'),
-      serial: z.string().optional().describe('Only if he wants a specific serial'), ...stoneFields }),
+    inputSchema: obj({ trip: tripArg, vendor: str('Vendor name or code, e.g. שפירא or MS'),
+      serial: str('Only if he wants a specific serial'), ...stoneFields }, ['vendor']),
   }, async ({ trip, vendor, serial, ...f }) => run(async () => {
     const id = newId('r');
     return change(await drive(), (doc, clock) => addStone(doc, clock, { trip, vendor, stone: { serial, ...f }, newId: id }));
@@ -120,8 +152,8 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('update_stone', {
     title: 'Change a stone',
     description: 'Change some fields of a stone, found by serial. Only the fields given are changed.',
-    inputSchema: z.object({ serial: z.string().describe('The stone to change, e.g. MS-03'), trip: stoneTripArg,
-      new_serial: z.string().optional().describe('Rename the serial'), ...stoneFields }),
+    inputSchema: obj({ serial: str('The stone to change, e.g. MS-03'), trip: stoneTripArg,
+      new_serial: str('Rename the serial'), ...stoneFields }, ['serial']),
     annotations: { idempotentHint: true },
   }, async ({ serial, trip, new_serial, ...f }) => run(async () =>
     change(await drive(), (doc, clock) => updateStone(doc, clock, { stone: serial, trip, changes: { serial: new_serial, ...f } }))));
@@ -129,7 +161,7 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('delete_stone', {
     title: 'Delete a stone',
     description: 'Remove a stone from its vendor. Confirm with the user first. It can be brought back from the app\'s version history (↩️ שחזר גרסה קודמת).',
-    inputSchema: z.object({ serial: z.string(), trip: stoneTripArg }),
+    inputSchema: obj({ serial: str('e.g. MS-03'), trip: stoneTripArg }, ['serial']),
     annotations: { destructiveHint: true },
   }, async ({ serial, trip }) => run(async () =>
     change(await drive(), (doc, clock) => deleteStone(doc, clock, { stone: serial, trip }))));
@@ -137,9 +169,10 @@ export function registerTools(server: McpServer, drive: () => Promise<Drive>) {
   server.registerTool('add_vendor', {
     title: 'Add a vendor',
     description: 'Add a vendor to a trip. The code (2 to 6 English capital letters, e.g. RM) makes the serials RM-01, RM-02... If the vendor had a code on an earlier trip it is reused.',
-    inputSchema: z.object({ trip: tripArg, name: z.string(), code: z.string().optional() }),
+    inputSchema: obj({ trip: tripArg, name: str('Vendor name'), code: str('2 to 6 English capital letters') }, ['name']),
   }, async ({ trip, name, code }) => run(async () => {
     const vid = newId('v'), rowId = newId('r');
     return change(await drive(), (doc, clock) => addVendor(doc, clock, { trip, name, code, newId: vid, rowId }));
   }));
+  return list;
 }

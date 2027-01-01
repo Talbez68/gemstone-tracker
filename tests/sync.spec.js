@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FakeDrive, fetchFor } from './fake-drive.js';
 import * as G from '../mcp/src/gemstones.ts';
-import { registerTools } from '../mcp/src/tools.ts';
+import { tools as mcpTools } from '../mcp/src/tools.ts';
+import { handleMcp } from '../mcp/src/mcp.ts';
 
 const STORAGE_KEY = 'gemstone-tracker-v2';
 const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP8z8Dwn4EIwDiqEAB1zwv1V0j5ZgAAAABJRU5ErkJggg==';
@@ -563,12 +564,14 @@ test.describe('the assistant (MCP server) as a third device', () => {
   const mcp = (drive) => new G.Drive('tok', fetchFor(drive, 'mcp'));
   /* the tools exactly as an assistant calls them */
   function tools(drive) {
-    const t = {};
-    registerTools({ registerTool: (name, _cfg, cb) => { t[name] = async (args = {}) => {
-      const r = await cb(args); const text = r.content[0].text;
+    // through the MCP endpoint itself, as JSON-RPC over HTTP
+    const post = async (msg) => (await handleMcp(new Request('https://x/mcp', { method: 'POST', body: JSON.stringify(msg) }),
+      () => mcpTools(async () => mcp(drive)), { name: 'Gemstone Tracker', version: 't', instructions: '' })).json();
+    return new Proxy({}, { get: (_, name) => async (args = {}) => {
+      const r = (await post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result;
+      const text = r.content[0].text;
       if (r.isError) throw new Error(text); return JSON.parse(text);
-    }; } }, async () => mcp(drive));
-    return t;
+    } });
   }
 
   test('reads trips, vendors and stones with their totals', async ({ browser }) => {
@@ -657,6 +660,21 @@ test.describe('the assistant (MCP server) as a third device', () => {
     await expect(t.update_stone({ serial: 'MS-01', weight: -1 })).rejects.toThrow(/positive number/);
     await expect(t.update_stone({ serial: 'MS-01', new_serial: 'MS-02' })).rejects.toThrow(/already has a stone MS-02/);
     expect(drive.byName('gemstones.json').version).toBe(before);
+  });
+
+  test('speaks MCP: initialize, the tool list, notifications, bad arguments', async () => {
+    const info = { name: 'Gemstone Tracker', version: '1', instructions: 'hi' };
+    const call = (msg) => handleMcp(new Request('https://x/mcp', { method: 'POST', body: JSON.stringify(msg) }), () => mcpTools(async () => mcp(new FakeDrive())), info);
+    const init = await (await call({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } })).json();
+    expect(init.result).toMatchObject({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'Gemstone Tracker' }, instructions: 'hi' });
+    expect((await call({ jsonrpc: '2.0', method: 'notifications/initialized' })).status).toBe(202);
+    const list = (await (await call({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()).result.tools;
+    expect(list.map((t) => t.name)).toEqual(['list_trips', 'get_trip', 'search_stones', 'get_stone', 'add_stone', 'update_stone', 'delete_stone', 'add_vendor']);
+    expect(list.find((t) => t.name === 'add_stone').inputSchema).toMatchObject({ type: 'object', required: ['vendor'] });
+    const bad = (await (await call({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_stone', arguments: { serial: 5 } } })).json()).result;
+    expect(bad).toMatchObject({ isError: true }); expect(bad.content[0].text).toMatch(/"serial" must be string/);
+    expect((await (await call({ jsonrpc: '2.0', id: 4, method: 'nope' })).json()).error.code).toBe(-32601);
+    expect((await handleMcp(new Request('https://x/mcp'), () => [], info)).status).toBe(405);
   });
 
   test('no gemstones.json yet: the assistant says how to connect the app first', async () => {

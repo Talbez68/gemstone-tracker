@@ -11,7 +11,7 @@
   // The URL MCP clients connect to. Set it to your deployed URL, for example
   // https://<worker-name>.<your-subdomain>.workers.dev/mcp
   "vars": {
-    "MCP_RESOURCE": "http://localhost:8788/mcp",
+    "MCP_RESOURCE": "https://gemstone-tracker-mcp.talbez68.workers.dev/mcp",
     // Only these Google accounts may sign in (comma-separated). Empty = any account,
     // which is still safe: each account only ever sees its own Drive.
     "ALLOWED_EMAILS": "",
@@ -19,7 +19,7 @@
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "<Add-KV-ID>"
+      "id": "818de42ed7e54614adf92e51bc9b70ee"
     }
   ],
   "observability": {

@@ -4,45 +4,39 @@
    Sign-in is Google's: the assistant sends him to Google once, he picks the
    same Google account the app syncs with, and from then on the assistant
    reads and writes the same gemstones.json in his Drive that the app uses.
-   Built on Cloudflare's remote-mcp-google-oauth template. */
+   Sign-in is built on Cloudflare's remote-mcp-google-oauth template. */
 import { env } from "cloudflare:workers";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
-import { McpServer } from "@modelcontextprotocol/server";
-import { createMcpHandler, getMcpAuthContext } from "agents/mcp/server";
 import { GoogleHandler } from "./google-handler";
 import { Drive } from "./gemstones";
-import { INSTRUCTIONS, registerTools } from "./tools";
+import { handleMcp } from "./mcp";
+import { INSTRUCTIONS, tools } from "./tools";
 import { refreshGoogleToken, type Props } from "./utils";
 
 export type { Props };
 
 /* A Google access token lasts an hour; the refresh token kept from sign-in renews it. */
-async function driveForRequest(): Promise<Drive> {
-	const props = getMcpAuthContext()?.props as Props | undefined;
-	if (!props?.accessToken) throw new Error("Not signed in to Google. Reconnect the connector.");
-	let token = props.accessToken;
-	if (!props.expiresAt || Date.now() > props.expiresAt - 60_000) {
-		if (!props.refreshToken) throw new Error("Google sign-in expired. Reconnect the connector.");
-		token = await refreshGoogleToken(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, props.refreshToken);
-	}
-	return new Drive(token);
+function driveFor(props: Props | undefined): () => Promise<Drive> {
+	let drive: Drive | null = null;
+	return async () => {
+		if (drive) return drive;
+		if (!props?.accessToken) throw new Error("Not signed in to Google. Reconnect the connector.");
+		let token = props.accessToken;
+		if (!props.expiresAt || Date.now() > props.expiresAt - 60_000) {
+			if (!props.refreshToken) throw new Error("Google sign-in expired. Reconnect the connector.");
+			token = await refreshGoogleToken(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET, props.refreshToken);
+		}
+		return (drive = new Drive(token));
+	};
 }
 
-function createServer() {
-	const server = new McpServer(
-		{ name: "Gemstone Tracker", version: "1.0.0" },
-		{ instructions: INSTRUCTIONS },
-	);
-	registerTools(server, driveForRequest);
-	return server;
-}
-
-const mcpHandler = createMcpHandler(createServer);
+const INFO = { name: "Gemstone Tracker", version: "1.0.0", instructions: INSTRUCTIONS };
 
 export default new OAuthProvider<Env>({
 	apiHandler: {
-		fetch(request: Request, env: Env, ctx: ExecutionContext) {
-			return mcpHandler(request, env, ctx);
+		fetch(request: Request, _env: Env, ctx: ExecutionContext) {
+			const props = (ctx as unknown as { props?: Props }).props;
+			return handleMcp(request, () => tools(driveFor(props)), INFO);
 		},
 	},
 	apiRoute: "/mcp",
